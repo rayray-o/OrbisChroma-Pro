@@ -3,6 +3,13 @@
 // This does NOT capture HDMI or the game framebuffer.
 
 #include <sys/types.h>
+
+// OpenOrbis' FreeBSD-derived kernel headers use BSD aliases that are not
+// exposed by sys/types.h in the pinned CI toolchain configuration. Keep
+// these compatibility typedefs before including any <orbis/...> headers.
+typedef unsigned short u_short;
+typedef unsigned int u_int;
+
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>

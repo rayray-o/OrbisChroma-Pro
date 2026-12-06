@@ -58,14 +58,20 @@ The original cleanup restored code and immediately unmapped trampoline storage. 
 4. **Firmware compatibility remains conditional.** No fixed firmware offsets are used, but each firmware/GoldHEN combination must expose compatible Pad functions and safe prologues. The firmware list supported by GoldHEN is not automatically the plugin's verified support list.
 5. **Screen/HDMI Ambilight is not implemented.** This code only adapts colours requested by games through the Pad API.
 
+## Run #29 cross-compilation regression correction
+
+The first replacement attempt omitted two BSD compatibility typedefs that were present in the known-good Run #17 source. The pinned OpenOrbis headers reference `u_short` and `u_int`, while this toolchain configuration does not expose those aliases through `<sys/types.h>`. The replacement `source/main.cpp` now declares `u_short` and `u_int` immediately after `<sys/types.h>` and before any `<orbis/...>` headers, matching the successful baseline's compatibility arrangement.
+
+The host-side sanitizer test suite was rerun after this correction and passed. The PS4 cross-toolchain build has **not** yet been rerun, so this corrects the exact compiler diagnostic observed in Run #29 but does not establish that the complete PRX build now succeeds.
+
 ## Validation status of this replacement ZIP
 
 | Check | Result |
 |---|---|
-| Host colour and Pad-read contract tests | Passed |
+| Host colour and Pad-read contract tests after Run #29 correction | Passed |
 | Host syntax-only compile using API stubs | Passed |
 | Run #17 baseline PRX structural inspection | Passed |
-| New replacement cross-toolchain build | Not run here; OpenOrbis SDK/container unavailable locally |
+| New replacement cross-toolchain build after Run #29 correction | Not yet rerun; GitHub Actions must confirm |
 | New replacement on-console load and runtime tests | Not run |
 
 Do not replace the baseline PRX with a claim that it contains these fixes. A new PRX must be generated from this replacement source by the pinned GitHub Actions build and then tested on a PS4.

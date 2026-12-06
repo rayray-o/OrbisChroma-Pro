@@ -25,6 +25,7 @@ typedef unsigned int u_int;
 #include "HDE64.h"
 #include "color_engine.h"
 #include "pad_read_contract.h"
+#include "hotkey_contract.h"
 
 #if defined(__GNUC__)
 #define ORCHROMA_EXPORT __attribute__((visibility("default")))
@@ -42,12 +43,20 @@ using orchroma::MODE_OFF;
 static const uint32_t kModeDebounceMs = 550;
 static const uint32_t kLedUpdateHz = 60;
 static const uint32_t kBlackThreshold = 7;
-static const uint32_t kMaxPadReadCount = 64;
+static const uint32_t kMaxPadReadCount = ORBIS_PAD_MAX_DATA_NUM;
 static const uint32_t kPadStateCount = 32;
 static const size_t kAbsoluteJumpSize = 14;
 static const size_t kMaximumPatchSize = 64;
 static const uint32_t kUnloadWaitMs = 2000;
 static const uint32_t kUnloadGraceMs = 100;
+
+static_assert(ORBIS_CHROMA_MODE_HOTKEY_MASK ==
+                  (ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_TOUCH_PAD),
+              "Hotkey mask must remain L1 + R1 + touchpad click");
+static_assert(sizeof(OrbisNotificationRequest) == 0xC30,
+              "Unexpected OpenOrbis notification request layout");
+static_assert(offsetof(OrbisNotificationRequest, message) == 0x2D,
+              "Unexpected OpenOrbis notification message offset");
 
 struct HookRecord {
     Detour detour;
@@ -81,6 +90,7 @@ static volatile uint32_t g_mode = MODE_CINEMATIC;
 static volatile uint32_t g_shuttingDown = 0;
 static volatile uint32_t g_activeCallbacks = 0;
 static volatile uint32_t g_padStateLock = 0;
+static volatile uint32_t g_inputPollNotificationSent = 0;
 static uint64_t g_tickFrequency = 1;
 static uint8_t g_gammaLut[256];
 static bool g_colorTablesReady = false;
@@ -142,10 +152,56 @@ static void LogText(const char *message) {
     if (message) klog("[OrbisChroma Pro] %s\n", message);
 }
 
+// The OpenOrbis header defines this request as 0xC30 bytes. Keep the request
+// fully zero-initialized and bounded; never format arbitrary text into it.
+static bool SendNotification(const char *message) {
+    if (!message || !message[0]) return false;
+
+    OrbisNotificationRequest request;
+    memset(&request, 0, sizeof(request));
+    request.type = NotificationRequest;
+    request.unk3 = 0;
+    request.useIconImageUri = 0;
+    request.targetId = -1;
+    snprintf(request.message, sizeof(request.message), "%s", message);
+
+    const int32_t result = sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
+    if (result < 0) {
+        LogText("sceKernelSendNotificationRequest failed");
+        return false;
+    }
+    return true;
+}
+
+static void NotifyInputPollOnce(void) {
+    if (__atomic_exchange_n(&g_inputPollNotificationSent, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        SendNotification("OrbisChroma Pro: controller polling active");
+    }
+}
+
 static void LogMode(uint32_t mode) {
     if (mode == MODE_CINEMATIC) LogText("Cinematic Mode");
     else if (mode == MODE_VIVID) LogText("Vivid Action Mode");
     else LogText("OFF - native lightbar");
+}
+
+static void NotifyMode(uint32_t mode) {
+    if (mode == MODE_CINEMATIC) SendNotification("OrbisChroma Pro: CINEMATIC mode");
+    else if (mode == MODE_VIVID) SendNotification("OrbisChroma Pro: VIVID mode");
+    else SendNotification("OrbisChroma Pro: OFF - native lightbar");
+}
+
+static void LogHookFailure(const char *symbol, const char *reason) {
+    char message[192];
+    snprintf(message, sizeof(message), "%s hook failed: %s",
+             symbol ? symbol : "unknown", reason ? reason : "unspecified error");
+    LogText(message);
+}
+
+static void LogHookInstalled(const char *symbol) {
+    char message[128];
+    snprintf(message, sizeof(message), "%s hook installed", symbol ? symbol : "unknown");
+    LogText(message);
 }
 
 static void InitializeColorTables(void) {
@@ -253,34 +309,52 @@ static bool ResolveSymbol(int32_t module, const char *name, void **address) {
 // The pinned GoldHEN SDK detour copies the stolen instructions verbatim.
 // It does not relocate RIP-relative operands or relative branches. Reject
 // those prologues rather than creating a trampoline that may jump/read wrong.
-static bool AnalyzeSafePrologue(void *target, void *regionEnd, size_t *patchSize) {
+static bool AnalyzeSafePrologue(void *target, void *regionEnd, size_t *patchSize,
+                                const char **failureReason) {
+    if (failureReason) *failureReason = "invalid arguments";
     if (!target || !regionEnd || !patchSize) return false;
     const uintptr_t start = reinterpret_cast<uintptr_t>(target);
     const uintptr_t end = reinterpret_cast<uintptr_t>(regionEnd);
-    if (end <= start) return false;
+    if (end <= start) {
+        if (failureReason) *failureReason = "invalid executable memory range";
+        return false;
+    }
 
     size_t total = 0;
     while (total < kAbsoluteJumpSize) {
         const uintptr_t cursor = start + total;
-        // HDE64 may inspect up to 15 bytes for one instruction.
-        if (cursor > end || end - cursor < 15u) return false;
+        // HDE64 can inspect up to 16 bytes while decoding one instruction.
+        if (cursor > end || end - cursor < 16u) {
+            if (failureReason) *failureReason = "not enough readable bytes before region boundary";
+            return false;
+        }
         hde64s instruction;
         const unsigned int length = hde64_disasm(reinterpret_cast<const void *>(cursor), &instruction);
-        if (!length || length > 15u || (instruction.flags & F_ERROR)) return false;
+        if (!length || length > 15u || (instruction.flags & F_ERROR)) {
+            if (failureReason) *failureReason = "invalid x86-64 instruction in prologue";
+            return false;
+        }
 
-        // These cannot safely be copied to a trampoline without relocation.
-        if (instruction.flags & F_RELATIVE) return false;
+        if (instruction.flags & F_RELATIVE) {
+            if (failureReason) *failureReason = "relative branch/call cannot be relocated by pinned SDK";
+            return false;
+        }
         if ((instruction.flags & F_MODRM) &&
             instruction.modrm_mod == 0 && instruction.modrm_rm == 5 &&
             !(instruction.flags & F_PREFIX_67)) {
-            return false; // x86-64 RIP-relative memory operand.
+            if (failureReason) *failureReason = "RIP-relative operand cannot be relocated by pinned SDK";
+            return false;
         }
 
         total += length;
-        if (total > kMaximumPatchSize || total > end - start) return false;
+        if (total > kMaximumPatchSize || total > end - start) {
+            if (failureReason) *failureReason = "required patch exceeds safe function range";
+            return false;
+        }
     }
 
     *patchSize = total;
+    if (failureReason) *failureReason = nullptr;
     return true;
 }
 
@@ -307,26 +381,32 @@ static void FreeDetourStorage(HookRecord *record) {
     memset(record, 0, sizeof(*record));
 }
 
-static bool InstallDetour(HookRecord *record, void *target, void *hook) {
-    if (!record || !target || !hook) return false;
+static bool InstallDetour(HookRecord *record, void *target, void *hook, const char *symbol) {
+    if (!record || !target || !hook) {
+        LogHookFailure(symbol, "invalid hook arguments");
+        return false;
+    }
     memset(record, 0, sizeof(*record));
 
     void *regionStart = nullptr;
     void *regionEnd = nullptr;
     int32_t protection = 0;
     if (sceKernelQueryMemoryProtection(target, &regionStart, &regionEnd, &protection) < 0) {
+        LogHookFailure(symbol, "sceKernelQueryMemoryProtection failed");
         return false;
     }
     if (!regionStart || !regionEnd ||
         reinterpret_cast<uintptr_t>(target) < reinterpret_cast<uintptr_t>(regionStart) ||
         reinterpret_cast<uintptr_t>(regionEnd) <= reinterpret_cast<uintptr_t>(target) ||
         !(protection & VM_PROT_EXECUTE) || !(protection & VM_PROT_READ)) {
+        LogHookFailure(symbol, "target is not inside a readable executable region");
         return false;
     }
 
     size_t safePatchSize = 0;
-    if (!AnalyzeSafePrologue(target, regionEnd, &safePatchSize)) {
-        LogText("hook skipped: unsafe or unsupported function prologue");
+    const char *prologueFailure = nullptr;
+    if (!AnalyzeSafePrologue(target, regionEnd, &safePatchSize, &prologueFailure)) {
+        LogHookFailure(symbol, prologueFailure);
         return false;
     }
 
@@ -339,6 +419,7 @@ static bool InstallDetour(HookRecord *record, void *target, void *hook) {
         // The SDK changes target protection before allocating its stub.
         sceKernelMprotect(target, safePatchSize, protection);
         FreeDetourStorage(record);
+        LogHookFailure(symbol, "GoldHEN SDK detour allocation/install failed");
         return false;
     }
 
@@ -355,6 +436,7 @@ static bool InstallDetour(HookRecord *record, void *target, void *hook) {
         Detour_RestoreFunction(&record->detour);
         sceKernelMprotect(target, safePatchSize, protection);
         FreeDetourStorage(record);
+        LogHookFailure(symbol, "SDK trampoline size did not match validated prologue");
         return false;
     }
 
@@ -365,8 +447,10 @@ static bool InstallDetour(HookRecord *record, void *target, void *hook) {
     if (sceKernelMprotect(target, record->patchedSize, protection) < 0) {
         RestoreDetourPatch(record);
         FreeDetourStorage(record);
+        LogHookFailure(symbol, "could not restore original memory protection");
         return false;
     }
+    LogHookInstalled(symbol);
     return true;
 }
 
@@ -483,6 +567,7 @@ static void CycleMode(PadState *state, int32_t handle) {
     if (next == MODE_OFF) RestoreNativeLightBar(state, handle);
     else ApplyCurrentLedColor(state, handle, NowTicks());
     LogMode(next);
+    NotifyMode(next);
 }
 
 static void ProcessPadSample(int32_t handle, const OrbisPadData *data) {
@@ -490,8 +575,7 @@ static void ProcessPadSample(int32_t handle, const OrbisPadData *data) {
     PadState *state = FindPadState(handle, true);
     if (!state) return; // Fail open: keep the game's native lightbar behaviour.
 
-    const uint32_t required = ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_TOUCH_PAD;
-    const bool pressed = (data->buttons & required) == required;
+    const bool pressed = OrbisChromaModeHotkeyPressed(data->buttons);
     const uint32_t wasDown = __atomic_exchange_n(&state->hotkeyDown, pressed ? 1u : 0u,
                                                   __ATOMIC_ACQ_REL);
     if (pressed && !wasDown) {
@@ -517,7 +601,7 @@ static int32_t PadReadHook(int32_t handle, OrbisPadData *data, int32_t count) {
         result, count, static_cast<int32_t>(kMaxPadReadCount));
     if (!callback.ShouldIntercept() || !data || sampleCount == 0) return result;
 
-    // On success, count is the caller-provided capacity; process those samples.
+    NotifyInputPollOnce();
     for (int32_t i = 0; i < sampleCount; ++i) {
         ProcessPadSample(handle, &data[i]);
     }
@@ -528,6 +612,7 @@ static int32_t PadReadStateHook(int32_t handle, OrbisPadData *data) {
     CallbackScope callback;
     const int32_t result = OriginalPadReadState(handle, data);
     if (callback.ShouldIntercept() && result == 0 && data) {
+        NotifyInputPollOnce();
         ProcessPadSample(handle, data);
     }
     return result;
@@ -634,39 +719,68 @@ static bool InstallPadHooks(void) {
     const bool haveRead = ResolveSymbol(g_padModuleHandle, "scePadRead", &readAddress);
     const bool haveReadState = ResolveSymbol(g_padModuleHandle, "scePadReadState", &readStateAddress);
     if (!ResolveSymbol(g_padModuleHandle, "scePadSetLightBar", &setAddress)) {
-        LogText("required export scePadSetLightBar unavailable");
+        LogHookFailure("scePadSetLightBar", "required export not found");
         return false;
     }
     const bool haveReset = ResolveSymbol(g_padModuleHandle, "scePadResetLightBar", &resetAddress);
     const bool haveClose = ResolveSymbol(g_padModuleHandle, "scePadClose", &closeAddress);
 
-    if (!InstallDetour(&g_padSetLightBarHook, setAddress, reinterpret_cast<void *>(&PadSetLightBarHook))) {
-        LogText("could not install scePadSetLightBar hook");
+    if (!InstallDetour(&g_padSetLightBarHook, setAddress,
+                       reinterpret_cast<void *>(&PadSetLightBarHook), "scePadSetLightBar")) {
         return false;
     }
 
-    if (haveReset) InstallDetour(&g_padResetLightBarHook, resetAddress,
-                                 reinterpret_cast<void *>(&PadResetLightBarHook));
-    if (haveClose) InstallDetour(&g_padCloseHook, closeAddress,
-                                 reinterpret_cast<void *>(&PadCloseHook));
-    if (haveRead) InstallDetour(&g_padReadHook, readAddress,
-                                reinterpret_cast<void *>(&PadReadHook));
-    if (haveReadState) InstallDetour(&g_padReadStateHook, readStateAddress,
-                                     reinterpret_cast<void *>(&PadReadStateHook));
+    if (haveReset) {
+        InstallDetour(&g_padResetLightBarHook, resetAddress,
+                      reinterpret_cast<void *>(&PadResetLightBarHook), "scePadResetLightBar");
+    }
+    if (haveClose) {
+        InstallDetour(&g_padCloseHook, closeAddress,
+                      reinterpret_cast<void *>(&PadCloseHook), "scePadClose");
+    }
+
+    if (haveRead) {
+        InstallDetour(&g_padReadHook, readAddress,
+                      reinterpret_cast<void *>(&PadReadHook), "scePadRead");
+    } else {
+        LogHookFailure("scePadRead", "export not found in libScePad");
+    }
+    if (haveReadState) {
+        InstallDetour(&g_padReadStateHook, readStateAddress,
+                      reinterpret_cast<void *>(&PadReadStateHook), "scePadReadState");
+    } else {
+        LogHookFailure("scePadReadState", "export not found in libScePad");
+    }
 
     if (!g_padReadHook.installed && !g_padReadStateHook.installed) {
-        // The lightbar feature can still operate on game colour requests.
-        // Only the in-game mode hotkey is unavailable on this runtime.
-        LogText("lightbar active; no safe input hook, mode hotkey unavailable");
+        LogText("lightbar active; no safe input hook; mode hotkey unavailable");
     }
     return true;
+}
+
+static void NotifyStartupStatus(void) {
+    char message[160];
+    if (g_padReadHook.installed && g_padReadStateHook.installed) {
+        snprintf(message, sizeof(message),
+                 "OrbisChroma Pro loaded - hotkey READY (Read + ReadState)");
+    } else if (g_padReadHook.installed) {
+        snprintf(message, sizeof(message),
+                 "OrbisChroma Pro loaded - hotkey READY (scePadRead)");
+    } else if (g_padReadStateHook.installed) {
+        snprintf(message, sizeof(message),
+                 "OrbisChroma Pro loaded - hotkey READY (ReadState)");
+    } else {
+        snprintf(message, sizeof(message),
+                 "OrbisChroma Pro loaded - HOTKEY UNAVAILABLE");
+    }
+    SendNotification(message);
 }
 
 extern "C" {
 ORCHROMA_EXPORT const char *g_pluginName = "OrbisChromaPro";
 ORCHROMA_EXPORT const char *g_pluginDesc = "Adaptive DualShock 4 lightbar enhancement";
 ORCHROMA_EXPORT const char *g_pluginAuth = "OrbisChromaPro contributors";
-ORCHROMA_EXPORT uint32_t g_pluginVersion = 0x00020100;
+ORCHROMA_EXPORT uint32_t g_pluginVersion = 0x00020200;
 
 ORCHROMA_EXPORT int32_t plugin_load(int32_t argc, const char *argv[]) {
     (void)argc;
@@ -674,6 +788,7 @@ ORCHROMA_EXPORT int32_t plugin_load(int32_t argc, const char *argv[]) {
 
     AtomicStore32(&g_shuttingDown, 0);
     AtomicStore32(&g_activeCallbacks, 0);
+    AtomicStore32(&g_inputPollNotificationSent, 0);
     AtomicStore32(&g_mode, MODE_CINEMATIC);
     InitializePadStates();
     InitializeColorTables();
@@ -683,21 +798,25 @@ ORCHROMA_EXPORT int32_t plugin_load(int32_t argc, const char *argv[]) {
 
     if (!ResolveKernelFunctions()) {
         LogText("kernel resolver unavailable");
+        SendNotification("OrbisChroma Pro failed: kernel resolver unavailable");
         return -1;
     }
 
     g_padModuleHandle = LoadSystemModule("libScePad.sprx");
     if (g_padModuleHandle <= 0) {
         LogText("could not load libScePad");
+        SendNotification("OrbisChroma Pro failed: libScePad unavailable");
         return -1;
     }
 
     if (!InstallPadHooks()) {
         LogText("controller hook setup failed");
         UninstallPadHooks();
+        SendNotification("OrbisChroma Pro failed: lightbar hook unavailable");
         return -1;
     }
 
+    NotifyStartupStatus();
     LogText("loaded: symbol-resolved adaptive lightbar mode");
     return 0;
 }

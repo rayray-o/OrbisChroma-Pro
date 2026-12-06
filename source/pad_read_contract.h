@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 // OpenOrbis documents scePadRead as returning zero on success. The count
-// argument is an input capacity, not the success return value.
+// argument is the caller-provided sample capacity, not the success return.
 inline int32_t OrbisChromaPadReadSampleCount(int32_t result,
                                               int32_t requestedCount,
                                               int32_t maximumCount) {

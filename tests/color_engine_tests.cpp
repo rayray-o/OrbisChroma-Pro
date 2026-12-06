@@ -1,6 +1,7 @@
 #include "../source/color_engine.h"
 #include "../source/pad_read_contract.h"
 #include "../source/hotkey_contract.h"
+#include "../source/notification_abi.h"
 
 #include <cassert>
 #include <cmath>
@@ -50,12 +51,20 @@ static void TestBreathingAndBlackDetection() {
 }
 
 static void TestPadReadReturnContract() {
+    assert(ORBIS_CHROMA_PAD_MAX_DATA_NUM == 64);
     assert(OrbisChromaPadReadSampleCount(0, 1, 64) == 1);
     assert(OrbisChromaPadReadSampleCount(0, 64, 64) == 64);
     assert(OrbisChromaPadReadSampleCount(1, 1, 64) == 0);
     assert(OrbisChromaPadReadSampleCount(-1, 1, 64) == 0);
     assert(OrbisChromaPadReadSampleCount(0, 0, 64) == 0);
     assert(OrbisChromaPadReadSampleCount(0, 65, 64) == 0);
+}
+
+static void TestNotificationRequestAbi() {
+    assert(sizeof(OrbisChromaNotificationRequest) == 0xC30);
+    assert(offsetof(OrbisChromaNotificationRequest, useIconImageUri) == 0x2C);
+    assert(offsetof(OrbisChromaNotificationRequest, message) == 0x2D);
+    assert(ORBIS_CHROMA_NOTIFICATION_REQUEST == 0);
 }
 
 static void TestModeHotkeyMask() {
@@ -87,6 +96,7 @@ int main() {
     TestEnhancementBounds();
     TestBreathingAndBlackDetection();
     TestPadReadReturnContract();
+    TestNotificationRequestAbi();
     TestModeHotkeyMask();
     TestGammaMonotonicity();
     std::puts("OrbisChroma Pro tests: PASS");

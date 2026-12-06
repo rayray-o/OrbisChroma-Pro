@@ -21,41 +21,85 @@ jobs:
       - name: Checkout project
         uses: actions/checkout@v5
 
-      - name: Clone GoldHEN Plugin SDK
-        run: |
-          mkdir -p deps
-          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git deps/GoldHEN_Plugins_SDK
+      - name: Set up Go for the OpenOrbis create-fself helper
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
 
-      - name: Build with OpenOrbis toolchain
+      - name: Fetch pinned build dependencies
+        shell: bash
         run: |
+          set -euo pipefail
+          mkdir -p deps .ci-tools
+
+          git clone https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git deps/GoldHEN_Plugins_SDK
+          git -C deps/GoldHEN_Plugins_SDK checkout --detach bcea3c7ef01dac6d7f9f49ebf9e90fe66d86f5f7
+
+          git clone https://github.com/OpenOrbis/create-fself.git deps/create-fself
+          git -C deps/create-fself checkout --detach f2da6229684ce320f673c06fceac9c218f621788
+
+      - name: Build create-fself from its upstream Go source
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd deps/create-fself/cmd/create-fself
+            go build -trimpath -modfile=go-linux.mod -ldflags="-s -w" \
+              -o "$GITHUB_WORKSPACE/.ci-tools/create-fself" .
+          )
+          chmod 0755 .ci-tools/create-fself
+          test -x .ci-tools/create-fself
+          file .ci-tools/create-fself
+
+      - name: Build PRX with the pinned OpenOrbis toolchain
+        shell: bash
+        env:
+          OPENORBIS_IMAGE: openorbisofficial/toolchain@sha256:f752d09f9d3227c729ee069f29a05450bd8fa4ef5e785c0929ab8479f7dc4e64
+        run: |
+          set -euo pipefail
           docker run --rm --user root \
             --entrypoint /bin/bash \
             -v "$GITHUB_WORKSPACE:/workspace" \
             -w /workspace \
             -e GOLDHEN_SDK=/workspace/deps/GoldHEN_Plugins_SDK \
-            openorbisofficial/toolchain@sha256:f752d09f9d3227c729ee069f29a05450bd8fa4ef5e785c0929ab8479f7dc4e64 \
+            "$OPENORBIS_IMAGE" \
             -lc '
               set -euo pipefail
-              echo "Searching the pinned OpenOrbis image for create-fself..."
-              CREATE_FSELF="$(find / -type f -path "*/bin/linux/create-fself" -print -quit 2>/dev/null || true)"
-              if [ -z "$CREATE_FSELF" ]; then
-                echo "ERROR: create-fself was not found in the OpenOrbis container."
-                find / -iname "*fself*" -print 2>/dev/null | head -80 || true
-                exit 20
-              fi
-              export OO_PS4_TOOLCHAIN="${CREATE_FSELF%/bin/linux/create-fself}"
-              echo "Using OpenOrbis toolchain: $OO_PS4_TOOLCHAIN"
+              export OO_PS4_TOOLCHAIN="${OO_PS4_TOOLCHAIN:-/lib/OpenOrbisSDK}"
+              export GOLDHEN_SDK="${GOLDHEN_SDK:-/workspace/deps/GoldHEN_Plugins_SDK}"
+              export PATH="$OO_PS4_TOOLCHAIN/bin/linux:$OO_PS4_TOOLCHAIN:$PATH"
+
+              echo "OpenOrbis SDK: $OO_PS4_TOOLCHAIN"
+              echo "GoldHEN SDK: $GOLDHEN_SDK"
               test -f "$OO_PS4_TOOLCHAIN/link.x"
-              test -x "$CREATE_FSELF"
+              test -d "$OO_PS4_TOOLCHAIN/include/orbis"
+              test -f "$GOLDHEN_SDK/Makefile"
+
+              mkdir -p "$OO_PS4_TOOLCHAIN/bin/linux"
+              install -m 0755 /workspace/.ci-tools/create-fself \
+                "$OO_PS4_TOOLCHAIN/bin/linux/create-fself"
+
+              for tool in clang clang++ ld.lld llvm-ar; do
+                command -v "$tool" >/dev/null 2>&1 || {
+                  echo "ERROR: required tool not on PATH: $tool"
+                  exit 30
+                }
+                printf "%s: " "$tool"
+                command -v "$tool"
+              done
+
+              "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" -h >/dev/null 2>&1
               make clean
               make
-              test -s build/OrbisChromaPro.prx
+
+              test -s build/OrbisChromaPro.elf
               test -s build/OrbisChromaPro.oelf
-              ls -lh build/OrbisChromaPro.prx build/OrbisChromaPro.oelf
+              test -s build/OrbisChromaPro.prx
+              ls -lh build/OrbisChromaPro.elf build/OrbisChromaPro.oelf build/OrbisChromaPro.prx
               sha256sum build/OrbisChromaPro.prx
             '
 
-      - name: Upload PRX artifact
+      - name: Upload PRX build artifact
         uses: actions/upload-artifact@v4
         with:
           name: OrbisChromaPro-${{ github.run_number }}-${{ github.run_attempt }}

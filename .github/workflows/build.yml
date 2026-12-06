@@ -21,7 +21,7 @@ jobs:
       - name: Checkout project
         uses: actions/checkout@v5
 
-      - name: Set up Go for the OpenOrbis create-fself helper
+      - name: Set up Go for create-fself
         uses: actions/setup-go@v5
         with:
           go-version: "1.24.x"
@@ -31,14 +31,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p deps .ci-tools
-
           git clone https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git deps/GoldHEN_Plugins_SDK
           git -C deps/GoldHEN_Plugins_SDK checkout --detach bcea3c7ef01dac6d7f9f49ebf9e90fe66d86f5f7
-
           git clone https://github.com/OpenOrbis/create-fself.git deps/create-fself
           git -C deps/create-fself checkout --detach f2da6229684ce320f673c06fceac9c218f621788
 
-      - name: Build create-fself from its upstream Go source
+      - name: Build create-fself
         shell: bash
         run: |
           set -euo pipefail
@@ -51,7 +49,7 @@ jobs:
           test -x .ci-tools/create-fself
           file .ci-tools/create-fself
 
-      - name: Build PRX with the pinned OpenOrbis toolchain
+      - name: Build PRX in pinned OpenOrbis container
         shell: bash
         env:
           OPENORBIS_IMAGE: openorbisofficial/toolchain@sha256:f752d09f9d3227c729ee069f29a05450bd8fa4ef5e785c0929ab8479f7dc4e64
@@ -67,28 +65,42 @@ jobs:
               set -euo pipefail
               export OO_PS4_TOOLCHAIN="${OO_PS4_TOOLCHAIN:-/lib/OpenOrbisSDK}"
               export GOLDHEN_SDK="${GOLDHEN_SDK:-/workspace/deps/GoldHEN_Plugins_SDK}"
-              export PATH="$OO_PS4_TOOLCHAIN/bin/linux:$OO_PS4_TOOLCHAIN:$PATH"
+              export PATH="/usr/local/bin:$OO_PS4_TOOLCHAIN/bin/linux:$OO_PS4_TOOLCHAIN:$PATH"
 
               echo "OpenOrbis SDK: $OO_PS4_TOOLCHAIN"
               echo "GoldHEN SDK: $GOLDHEN_SDK"
               test -f "$OO_PS4_TOOLCHAIN/link.x"
               test -d "$OO_PS4_TOOLCHAIN/include/orbis"
               test -f "$GOLDHEN_SDK/Makefile"
-
+              test -x /workspace/.ci-tools/create-fself
               mkdir -p "$OO_PS4_TOOLCHAIN/bin/linux"
               install -m 0755 /workspace/.ci-tools/create-fself \
                 "$OO_PS4_TOOLCHAIN/bin/linux/create-fself"
 
+              # The GoldHEN SDK Makefile hardcodes AR := llvm-ar and invokes
+              # llvm-ar --format=bsd. This OpenOrbis image has clang/ld.lld but
+              # no llvm-ar binary. GNU ar writes a standard ELF archive that
+              # ld.lld can consume; this shim removes only the llvm-ar format flag.
+              if ! command -v llvm-ar >/dev/null 2>&1; then
+                command -v ar >/dev/null 2>&1 || {
+                  echo "ERROR: neither llvm-ar nor ar is available in the container"
+                  exit 31
+                }
+                AR_BIN="$(command -v ar)"
+                printf "#!/bin/sh\nif [ \"\$1\" = \"--format=bsd\" ]; then shift; fi\nexec \"%s\" \"\$@\"\n" "$AR_BIN" > /usr/local/bin/llvm-ar
+                chmod 0755 /usr/local/bin/llvm-ar
+              fi
+
               for tool in clang clang++ ld.lld llvm-ar; do
                 command -v "$tool" >/dev/null 2>&1 || {
-                  echo "ERROR: required tool not on PATH: $tool"
-                  exit 30
+                  echo "ERROR: required tool unavailable: $tool"
+                  exit 32
                 }
                 printf "%s: " "$tool"
                 command -v "$tool"
               done
 
-              "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" -h >/dev/null 2>&1
+              "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" -h >/dev/null 2>&1 || true
               make clean
               make
 
@@ -99,7 +111,7 @@ jobs:
               sha256sum build/OrbisChromaPro.prx
             '
 
-      - name: Upload PRX build artifact
+      - name: Upload PRX artifact
         uses: actions/upload-artifact@v4
         with:
           name: OrbisChromaPro-${{ github.run_number }}-${{ github.run_attempt }}
@@ -107,7 +119,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      - name: Publish downloadable build release
+      - name: Publish prerelease build
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:

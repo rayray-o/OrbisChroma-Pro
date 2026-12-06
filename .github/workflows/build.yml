@@ -25,6 +25,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.24.x"
+          cache: false
 
       - name: Fetch pinned build dependencies
         shell: bash
@@ -77,10 +78,8 @@ jobs:
               install -m 0755 /workspace/.ci-tools/create-fself \
                 "$OO_PS4_TOOLCHAIN/bin/linux/create-fself"
 
-              # The GoldHEN SDK Makefile hardcodes AR := llvm-ar and invokes
-              # llvm-ar --format=bsd. This OpenOrbis image has clang/ld.lld but
-              # no llvm-ar binary. GNU ar writes a standard ELF archive that
-              # ld.lld can consume; this shim removes only the llvm-ar format flag.
+              # The pinned GoldHEN Makefile hardcodes llvm-ar and passes
+              # --format=bsd. This image has GNU ar but not llvm-ar.
               if ! command -v llvm-ar >/dev/null 2>&1; then
                 command -v ar >/dev/null 2>&1 || {
                   echo "ERROR: neither llvm-ar nor ar is available in the container"

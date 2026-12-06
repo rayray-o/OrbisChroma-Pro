@@ -26,6 +26,7 @@ typedef unsigned int u_int;
 #include "color_engine.h"
 #include "pad_read_contract.h"
 #include "hotkey_contract.h"
+#include "notification_abi.h"
 
 #if defined(__GNUC__)
 #define ORCHROMA_EXPORT __attribute__((visibility("default")))
@@ -43,7 +44,13 @@ using orchroma::MODE_OFF;
 static const uint32_t kModeDebounceMs = 550;
 static const uint32_t kLedUpdateHz = 60;
 static const uint32_t kBlackThreshold = 7;
-static const uint32_t kMaxPadReadCount = ORBIS_PAD_MAX_DATA_NUM;
+// OpenOrbis Pad defines a 64-entry scePadRead buffer limit. Some older
+// pinned toolchain images omit the public macro, so keep the ABI limit local.
+static const uint32_t kMaxPadReadCount = ORBIS_CHROMA_PAD_MAX_DATA_NUM;
+#ifdef ORBIS_PAD_MAX_DATA_NUM
+static_assert(ORBIS_PAD_MAX_DATA_NUM == kMaxPadReadCount,
+              "OpenOrbis Pad read limit differs from the documented 64 entries");
+#endif
 static const uint32_t kPadStateCount = 32;
 static const size_t kAbsoluteJumpSize = 14;
 static const size_t kMaximumPatchSize = 64;
@@ -53,10 +60,6 @@ static const uint32_t kUnloadGraceMs = 100;
 static_assert(ORBIS_CHROMA_MODE_HOTKEY_MASK ==
                   (ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_TOUCH_PAD),
               "Hotkey mask must remain L1 + R1 + touchpad click");
-static_assert(sizeof(OrbisNotificationRequest) == 0xC30,
-              "Unexpected OpenOrbis notification request layout");
-static_assert(offsetof(OrbisNotificationRequest, message) == 0x2D,
-              "Unexpected OpenOrbis notification message offset");
 
 struct HookRecord {
     Detour detour;
@@ -80,6 +83,7 @@ struct PadState {
 
 using KernelDlsymFn = int32_t (*)(int32_t, const char *, void **);
 using KernelLoadStartModuleFn = uint32_t (*)(const char *, size_t, const void *, uint32_t, void *, void *);
+using KernelSendNotificationRequestFn = int32_t (*)(int32_t, void *, size_t, int32_t);
 using PadReadFn = int32_t (*)(int32_t, OrbisPadData *, int32_t);
 using PadReadStateFn = int32_t (*)(int32_t, OrbisPadData *);
 using PadSetLightBarFn = int32_t (*)(int32_t, OrbisPadColor *);
@@ -152,20 +156,24 @@ static void LogText(const char *message) {
     if (message) klog("[OrbisChroma Pro] %s\n", message);
 }
 
-// The OpenOrbis header defines this request as 0xC30 bytes. Keep the request
-// fully zero-initialized and bounded; never format arbitrary text into it.
+// Match the OpenOrbis notification ABI with a local, layout-checked request.
+// Keep the request zero-initialized and bound all message writes.
 static bool SendNotification(const char *message) {
     if (!message || !message[0]) return false;
 
-    OrbisNotificationRequest request;
-    memset(&request, 0, sizeof(request));
-    request.type = NotificationRequest;
+    OrbisChromaNotificationRequest request = {};
+    request.type = ORBIS_CHROMA_NOTIFICATION_REQUEST;
     request.unk3 = 0;
     request.useIconImageUri = 0;
     request.targetId = -1;
     snprintf(request.message, sizeof(request.message), "%s", message);
 
-    const int32_t result = sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
+    // Cast the imported function to a stable ABI signature. This avoids
+    // requiring the optional OrbisNotificationRequest declaration that is
+    // absent from some older OpenOrbis SDK snapshots used by the build image.
+    const KernelSendNotificationRequestFn sendRequest =
+        reinterpret_cast<KernelSendNotificationRequestFn>(&sceKernelSendNotificationRequest);
+    const int32_t result = sendRequest(0, &request, sizeof(request), 0);
     if (result < 0) {
         LogText("sceKernelSendNotificationRequest failed");
         return false;

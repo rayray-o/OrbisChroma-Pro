@@ -15,11 +15,14 @@ concurrency:
 
 jobs:
   build:
-    name: Build PS4 PRX
+    name: Test and build PS4 PRX
     runs-on: ubuntu-latest
     steps:
       - name: Checkout project
         uses: actions/checkout@v5
+
+      - name: Host-side colour-engine tests
+        run: make test
 
       - name: Set up Go for create-fself
         uses: actions/setup-go@v5
@@ -31,7 +34,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p deps .ci-tools
+          mkdir -p deps .ci-tools dist
           git clone https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git deps/GoldHEN_Plugins_SDK
           git -C deps/GoldHEN_Plugins_SDK checkout --detach bcea3c7ef01dac6d7f9f49ebf9e90fe66d86f5f7
           git clone https://github.com/OpenOrbis/create-fself.git deps/create-fself
@@ -78,11 +81,11 @@ jobs:
               install -m 0755 /workspace/.ci-tools/create-fself \
                 "$OO_PS4_TOOLCHAIN/bin/linux/create-fself"
 
-              # The pinned GoldHEN Makefile hardcodes llvm-ar and passes
-              # --format=bsd. This image has GNU ar but not llvm-ar.
+              # The pinned GoldHEN Makefile expects llvm-ar --format=bsd.
+              # The container has GNU ar but may not include llvm-ar.
               if ! command -v llvm-ar >/dev/null 2>&1; then
                 command -v ar >/dev/null 2>&1 || {
-                  echo "ERROR: neither llvm-ar nor ar is available in the container"
+                  echo "ERROR: neither llvm-ar nor ar is available"
                   exit 31
                 }
                 AR_BIN="$(command -v ar)"
@@ -99,22 +102,33 @@ jobs:
                 command -v "$tool"
               done
 
-              "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" -h >/dev/null 2>&1 || true
               make clean
               make
-
               test -s build/OrbisChromaPro.elf
               test -s build/OrbisChromaPro.oelf
               test -s build/OrbisChromaPro.prx
+              install -m 0644 build/OrbisChromaPro.prx /workspace/dist/OrbisChromaPro.prx
               ls -lh build/OrbisChromaPro.elf build/OrbisChromaPro.oelf build/OrbisChromaPro.prx
               sha256sum build/OrbisChromaPro.prx
             '
 
-      - name: Upload PRX artifact
+      - name: Verify generated PS4 library SELF
+        run: python3 tools/verify_prx.py dist/OrbisChromaPro.prx
+
+      - name: Prepare release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp README.md docs/COMPATIBILITY.md docs/AUDIT_REPORT.md dist/
+          (cd dist && sha256sum OrbisChromaPro.prx > SHA256SUMS)
+          (cd dist && zip -9 -q OrbisChromaPro-Release.zip OrbisChromaPro.prx README.md COMPATIBILITY.md AUDIT_REPORT.md SHA256SUMS)
+          ls -lh dist/*
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: OrbisChromaPro-${{ github.run_number }}-${{ github.run_attempt }}
-          path: build/OrbisChromaPro.prx
+          path: dist/*
           if-no-files-found: error
           retention-days: 90
 
@@ -126,4 +140,7 @@ jobs:
           name: OrbisChroma Pro build ${{ github.run_number }} (attempt ${{ github.run_attempt }})
           prerelease: true
           make_latest: false
-          files: build/OrbisChromaPro.prx
+          files: |
+            dist/OrbisChromaPro.prx
+            dist/OrbisChromaPro-Release.zip
+            dist/SHA256SUMS

@@ -16,9 +16,9 @@ Previously, `InstallPadHooks()` returned success even if both `scePadRead` and `
 
 Previously, mode changes were only written to the GoldHEN debug log. The PRX did not send PS4 notifications, so the user had no on-screen confirmation that it loaded or that a mode changed.
 
-**Change:** use the OpenOrbis `OrbisNotificationRequest` and `sceKernelSendNotificationRequest` API. The request is zero-initialized, the message is bounded, and compile-time checks verify the expected `0xC30` structure size and `0x2D` message offset.
+**Change:** use `sceKernelSendNotificationRequest` with a project-local request structure matching the documented OpenOrbis ABI. The pinned build image does not expose the `OrbisNotificationRequest` type or enum even though the notification function import is present. The local structure uses fixed-width fields, is zero-initialized, bounds the message, and has compile-time checks for the `0xC30` size and `0x2D` message offset. The function is called through a stable `void*` ABI signature so the source does not depend on the optional SDK typedef.
 
-Notifications now cover startup state, first successful input polling, and mode changes. Input polling notification is sent once per plugin load to avoid spamming the notification queue.
+Notifications cover startup state, first successful input polling, and mode changes. The input-poll notification is sent once per plugin load to avoid spamming the notification queue.
 
 ### 3. Failed hook installation had insufficient diagnostics
 
@@ -36,6 +36,15 @@ OpenOrbis defines L1 as `0x0400`, R1 as `0x0800`, and touchpad click as `0x10000
 
 OpenOrbis documents `scePadRead` and `scePadReadState` as returning zero on success and non-zero on failure. The Pad-read helper keeps that documented contract and rejects invalid requested counts outside the API's defined 64-entry maximum.
 
+### 6. Pinned-toolchain compile regression from Actions runs #45 and #46
+
+Both runs passed host tests, dependency setup, and the `create-fself` build. Both reached the PS4-target compile and failed because this source referenced SDK declarations that are not exposed by the pinned OpenOrbis image:
+
+- `ORBIS_PAD_MAX_DATA_NUM` was not declared in that image. The project now uses the documented 64-entry (`0x40`) `scePadRead` capacity locally and checks the SDK macro against it when the macro is available.
+- `OrbisNotificationRequest` and the unqualified `NotificationRequest` enum value were not declared. The project now carries a fixed-width local request structure matching the OpenOrbis ABI and calls the imported notification function through a stable function-pointer signature. Compile-time and host tests assert the required `0xC30` structure size and `0x2D` message offset.
+
+The workflow itself was not the failing component; the failure occurred while compiling `source/main.cpp` in the PRX build step.
+
 ## Existing safety design retained
 
 - Runtime symbol resolution is used instead of firmware-specific offsets.
@@ -48,10 +57,10 @@ OpenOrbis documents `scePadRead` and `scePadReadState` as returning zero on succ
 | Check | Result |
 |---|---|
 | Host sanitizer tests | Passed |
-| Host syntax-only compile of `source/main.cpp` against API stubs | Passed |
-| Shortcut mask contract tests | Passed |
-| OpenOrbis notification request layout assertions | Passed against the reconstructed header layout and checked source definition |
-| Pinned OpenOrbis / GoldHEN cross-toolchain build | Not run in this environment; GitHub Actions must confirm |
+| Host syntax-only compile of `source/main.cpp` against legacy-API stubs | Passed (`make test`) |
+| Shortcut mask contract tests | Covered by `make test` |
+| Notification ABI layout assertions | Compile-time and runtime host checks in `notification_abi.h` and `make test` |
+| Pinned OpenOrbis / GoldHEN cross-toolchain build | Must be confirmed by GitHub Actions; not claimed as passed here |
 | PS4 12.50 + GoldHEN runtime test | Not run; requires the user's console |
 
 ## Remaining risks and evidence gaps

@@ -27,6 +27,10 @@ The established mode shortcut remains **L1 + R1 + touchpad click**. The OpenOrbi
 
 Do not add a firmware to a verified-support list until the plugin has been tested on that firmware and exact GoldHEN build.
 
+## Notification ABI compatibility
+
+Some older OpenOrbis toolchain snapshots used by the pinned build image do not expose the notification request type and enum in their public headers. The project therefore carries a fixed-width local request structure with compile-time checks for the documented request size (`0xC30`) and message offset (`0x2D`). It invokes the imported `sceKernelSendNotificationRequest` function through a stable pointer signature rather than depending on that SDK typedef.
+
 ## What CI proves
 
 CI runs host-side tests, builds against pinned SDK inputs, checks the generated SELF header and embedded markers, and records a SHA-256 digest.

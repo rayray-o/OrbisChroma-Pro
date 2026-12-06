@@ -21,7 +21,7 @@ jobs:
       - name: Checkout project
         uses: actions/checkout@v5
 
-      - name: Host-side colour-engine tests
+      - name: Host-side tests
         run: make test
 
       - name: Set up Go for create-fself
@@ -81,15 +81,13 @@ jobs:
               install -m 0755 /workspace/.ci-tools/create-fself \
                 "$OO_PS4_TOOLCHAIN/bin/linux/create-fself"
 
-              # The pinned GoldHEN Makefile expects llvm-ar --format=bsd.
-              # The container has GNU ar but may not include llvm-ar.
               if ! command -v llvm-ar >/dev/null 2>&1; then
                 command -v ar >/dev/null 2>&1 || {
                   echo "ERROR: neither llvm-ar nor ar is available"
                   exit 31
                 }
                 AR_BIN="$(command -v ar)"
-                printf "#!/bin/sh\nif [ \"\$1\" = \"--format=bsd\" ]; then shift; fi\nexec \"%s\" \"\$@\"\n" "$AR_BIN" > /usr/local/bin/llvm-ar
+                printf "%s\n" "#!/bin/sh" "if [ \"\$1\" = \"--format=bsd\" ]; then shift; fi" "exec \"$AR_BIN\" \"\$@\"" > /usr/local/bin/llvm-ar
                 chmod 0755 /usr/local/bin/llvm-ar
               fi
 

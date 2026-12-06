@@ -146,15 +146,16 @@ static Rgb8 MidnightBreathingColor(uint64_t ticks) {
 static bool IsNearBlack(const Rgb8 &c) { return c.r <= kBlackThreshold && c.g <= kBlackThreshold && c.b <= kBlackThreshold; }
 static Rgb8 ApplyGamma(const Rgb8 &c) { return {g_gammaLut[c.r], g_gammaLut[c.g], g_gammaLut[c.b]}; }
 
-// Keep status output independent of optional notification APIs that are not
-// declared by the OpenOrbis headers used in the CI toolchain.
-static void NotifyText(const char *message) {
-    if (message) sceKernelDebugOutText(0, "%s\n", message);
+// The pinned OpenOrbis headers used by CI do not declare the newer debug
+// output helper. GoldHEN's Common.h exposes klog through stdio instead.
+// These are debug-log messages, not on-screen PlayStation notifications.
+static void LogText(const char *message) {
+    if (message) klog("[OrbisChroma Pro] %s\n", message);
 }
-static void NotifyMode(uint32_t mode) {
-    if (mode == MODE_CINEMATIC) NotifyText("OrbisChroma Pro: Cinematic Mode");
-    else if (mode == MODE_VIVID) NotifyText("OrbisChroma Pro: Vivid Action Mode");
-    else NotifyText("OrbisChroma Pro: OFF - native lightbar");
+static void LogMode(uint32_t mode) {
+    if (mode == MODE_CINEMATIC) LogText("Cinematic Mode");
+    else if (mode == MODE_VIVID) LogText("Vivid Action Mode");
+    else LogText("OFF - native lightbar");
 }
 
 static bool ResolveKernelFunctions(void) {
@@ -207,7 +208,10 @@ static bool InstallDetour(HookRecord *r, void *target, void *hook) {
     int32_t protection = 0;
     if (sceKernelQueryMemoryProtection(target, &regionStart, &regionEnd, &protection) < 0)
         return false;
-    if (!regionStart || !regionEnd || (uintptr_t)regionEnd <= (uintptr_t)target)
+    if (!regionStart || !regionEnd ||
+        (uintptr_t)target < (uintptr_t)regionStart ||
+        (uintptr_t)regionEnd <= (uintptr_t)target ||
+        !(protection & VM_PROT_EXECUTE))
         return false;
 
     // Save these before calling the SDK: its detour routine changes the
@@ -220,14 +224,22 @@ static bool InstallDetour(HookRecord *r, void *target, void *hook) {
     if (!stub) {
         // Stub allocation can fail after the SDK has already changed the
         // target to RWX. No code patch was written in that failure path.
-        sceKernelMprotect(target, sizeof(r->detour.JumpInstructions64), protection);
+        const size_t attemptedPatchSize = r->detour.StubSize > sizeof(r->detour.JumpInstructions64)
+            ? r->detour.StubSize - sizeof(r->detour.JumpInstructions64)
+            : sizeof(r->detour.JumpInstructions64);
+        sceKernelMprotect(target, attemptedPatchSize, protection);
         ReleaseDetourStorage(r, false);
         return false;
     }
 
     r->patchedSize = r->detour.StubSize > sizeof(r->detour.JumpInstructions64)
         ? r->detour.StubSize - sizeof(r->detour.JumpInstructions64) : 0;
-    if (stub != r->detour.StubPtr || r->patchedSize < sizeof(r->detour.JumpInstructions64)) {
+    const uintptr_t targetAddress = (uintptr_t)target;
+    const uintptr_t regionEndAddress = (uintptr_t)regionEnd;
+    const bool patchRangeValid = regionEndAddress > targetAddress &&
+        r->patchedSize > 0 && r->patchedSize <= (size_t)(regionEndAddress - targetAddress);
+    if (stub != r->detour.StubPtr ||
+        r->patchedSize < sizeof(r->detour.JumpInstructions64) || !patchRangeValid) {
         Detour_RestoreFunction(&r->detour);
         sceKernelMprotect(target, r->patchedSize ? r->patchedSize : sizeof(r->detour.JumpInstructions64), protection);
         ReleaseDetourStorage(r, false);
@@ -273,12 +285,14 @@ static void RestoreNativeLightBar(int32_t handle) {
     } else if (g_padResetLightBarHook.installed) OriginalPadResetLightBar(handle);
 }
 
-static void ApplyCurrentLedColor(int32_t handle, uint64_t now) {
-    if (handle < 0 || AtomicLoad32(&g_mode) == MODE_OFF || !g_padSetLightBarHook.detour.StubPtr) return;
+static int32_t ApplyCurrentLedColor(int32_t handle, uint64_t now) {
+    if (handle < 0 || AtomicLoad32(&g_mode) == MODE_OFF || !g_padSetLightBarHook.detour.StubPtr)
+        return -1;
     const uint64_t f = g_tickFrequency ? g_tickFrequency : 1;
-    const uint64_t interval = f / kLedUpdateHz;
+    const uint64_t rawInterval = f / kLedUpdateHz;
+    const uint64_t interval = rawInterval ? rawInterval : 1;
     const uint64_t previousTick = AtomicLoad64(&g_lastLedTick);
-    if (previousTick && now >= previousTick && now - previousTick < interval) return;
+    if (previousTick && now >= previousTick && now - previousTick < interval) return 0;
     AtomicStore64(&g_lastLedTick, now);
 
     const uint32_t mode = AtomicLoad32(&g_mode);
@@ -301,7 +315,7 @@ static void ApplyCurrentLedColor(int32_t handle, uint64_t now) {
     AtomicStore32(&g_outputColor,PackRgb(output));
     Rgb8 led = ApplyGamma(output);
     OrbisPadColor color = {led.r,led.g,led.b,0};
-    OriginalPadSetLightBar(handle,&color);
+    return OriginalPadSetLightBar(handle,&color);
 }
 
 static void CycleMode(int32_t handle) {
@@ -312,7 +326,7 @@ static void CycleMode(int32_t handle) {
     AtomicStore32(&g_outputInitialized,0);
     if (mode == MODE_OFF) RestoreNativeLightBar(handle);
     else ApplyCurrentLedColor(handle,NowTicks());
-    NotifyMode(mode);
+    LogMode(mode);
 }
 
 static void ProcessPadSample(int32_t handle, const OrbisPadData *data) {
@@ -323,7 +337,9 @@ static void ProcessPadSample(int32_t handle, const OrbisPadData *data) {
     const uint32_t wasDown = __atomic_exchange_n(&g_hotkeyDown,pressed?1u:0u,__ATOMIC_ACQ_REL);
     if (pressed && !wasDown) {
         const uint64_t now=NowTicks(), previous=AtomicLoad64(&g_lastHotkeyTick);
-        const uint64_t debounce=(g_tickFrequency*kModeDebounceMs)/1000u;
+        const uint64_t debounce = g_tickFrequency > UINT64_MAX / kModeDebounceMs
+            ? UINT64_MAX
+            : (g_tickFrequency * kModeDebounceMs) / 1000u;
         if (!previous || now<previous || now-previous>=debounce) {
             AtomicStore64(&g_lastHotkeyTick,now);
             CycleMode(handle);
@@ -351,16 +367,14 @@ static int32_t PadSetLightBarHook(int32_t h, OrbisPadColor *c) {
     AtomicStore32(&g_hasNativeColor,1);
     if(h>=0) AtomicStore32(&g_lastPadHandle,(uint32_t)h);
     if(AtomicLoad32(&g_mode)==MODE_OFF) return OriginalPadSetLightBar(h,c);
-    ApplyCurrentLedColor(h,NowTicks());
-    return 0;
+    return ApplyCurrentLedColor(h,NowTicks());
 }
 static int32_t PadResetLightBarHook(int32_t h) {
     AtomicStore32(&g_hasNativeColor,0);
     AtomicStore32(&g_outputInitialized,0);
     if(h>=0) AtomicStore32(&g_lastPadHandle,(uint32_t)h);
     if(AtomicLoad32(&g_mode)==MODE_OFF) return OriginalPadResetLightBar(h);
-    ApplyCurrentLedColor(h,NowTicks());
-    return 0;
+    return ApplyCurrentLedColor(h,NowTicks());
 }
 
 static bool InstallPadHooks(void) {
@@ -403,25 +417,25 @@ ORCHROMA_EXPORT int32_t plugin_load(int32_t argc,const char *argv[]) {
     InitializeColorTables();
     g_tickFrequency=sceKernelGetProcessTimeCounterFrequency();
     if(!g_tickFrequency) g_tickFrequency=1;
-    if(!ResolveKernelFunctions()) { NotifyText("OrbisChroma Pro: libkernel resolver unavailable"); return -1; }
+    if(!ResolveKernelFunctions()) { LogText("libkernel resolver unavailable"); return -1; }
     g_padModuleHandle=LoadSystemModule("libScePad.sprx");
-    if(g_padModuleHandle<=0) { NotifyText("OrbisChroma Pro: could not load libScePad"); return -1; }
+    if(g_padModuleHandle<=0) { LogText("could not load libScePad"); return -1; }
     if(!InstallPadHooks()) {
-        NotifyText("OrbisChroma Pro: controller hook setup failed");
+        LogText("controller hook setup failed");
         UninstallPadHooks();
         return -1;
     }
     AtomicStore32(&g_mode,MODE_CINEMATIC);
     AtomicStore64(&g_lastLedTick,0);
     AtomicStore32(&g_outputInitialized,0);
-    NotifyText("OrbisChroma Pro loaded: adaptive native-colour mode");
+    LogText("loaded: adaptive native-colour mode");
     return 0;
 }
 ORCHROMA_EXPORT int32_t plugin_unload(int32_t argc,const char *argv[]) {
     (void)argc; (void)argv;
     AtomicStore32(&g_mode,MODE_OFF);
     UninstallPadHooks();
-    NotifyText("OrbisChroma Pro unloaded");
+    LogText("unloaded");
     return 0;
 }
 ORCHROMA_HIDDEN int32_t module_start(int64_t argc,const void *args) { (void)argc; (void)args; return 0; }

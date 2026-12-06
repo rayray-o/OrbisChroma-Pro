@@ -1,33 +1,39 @@
+// OrbisChroma Pro - GoldHEN userland plugin
+// OpenOrbis PS4 Toolchain + GoldHEN_Plugins_SDK
+//
+// This build enhances the game's requested DS4 lightbar color. It does not
+// claim to capture the HDMI/display framebuffer. GPU buffer pointers are not
+// treated as CPU-readable merely because an address or pixel format is known.
+
+#include <sys/types.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
 
 #include <orbis/Pad.h>
-#include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
-#include <orbis/_types/kernel.h>
 
 #include "Common.h"
 #include "Detour.h"
 
-#ifndef ORCHROMA_EXPERIMENTAL_FB_READ
-#define ORCHROMA_EXPERIMENTAL_FB_READ 0
-#endif
-
 #if defined(__GNUC__)
-#define ORCHROMA_PUBLIC __attribute__((visibility("default")))
-#define ORCHROMA_HIDDEN __attribute__((visibility("hidden")))
+#define ORCHROMA_EXPORT __attribute__((visibility("default")))
+#define ORCHROMA_HIDDEN __attribute__((weak, visibility("hidden")))
 #else
-#define ORCHROMA_PUBLIC
+#define ORCHROMA_EXPORT
 #define ORCHROMA_HIDDEN
 #endif
 
-static const char kSystemIcon[] = "cxml://psnotification/tex_icon_system";
+static const char kPluginIcon[] = "cxml://psnotification/tex_icon_system";
+static const uint32_t kModeDebounceMs = 550;
+static const uint32_t kLedUpdateHz = 60;
+static const uint32_t kBlackThreshold = 7;
+static const uint32_t kMaxPadReadCount = 64;
 
-// Modes are deliberately numbered 1..3 to match the on-controller cycle.
 enum ChromaMode : uint32_t {
     MODE_CINEMATIC = 1,
     MODE_VIVID = 2,
@@ -46,78 +52,42 @@ struct Hsv {
     float v;
 };
 
-static volatile uint32_t g_mode = MODE_CINEMATIC;
-static volatile uint32_t g_lastPadHandle = 0xFFFFFFFFu;
-static volatile uint32_t g_lastNativeColor = 0;
-static volatile uint32_t g_hasNativeColor = 0;
-static volatile uint32_t g_targetColor = 0x06152Fu;
-static volatile uint32_t g_hasFrame = 0;
-static volatile uint32_t g_blackFrame = 0;
-static volatile uint32_t g_hotkeyWasDown = 0;
-static volatile uint64_t g_lastHotkeyTick = 0;
-static volatile uint64_t g_lastLedTick = 0;
-#if ORCHROMA_EXPERIMENTAL_FB_READ
-static volatile uint64_t g_lastSampleTick = 0;
-static uint8_t g_gammaLut[256];
-static Rgb8 g_smoothedColor = { 6, 18, 48 };
-static uint32_t g_colorTablesReady = 0;
-#endif
+struct HookRecord {
+    Detour detour;
+    void *target;
+    size_t patchedSize;
+    int32_t originalProtection;
+    uint32_t installed;
+};
 
 using KernelDlsymFn = int32_t (*)(int32_t, const char *, void **);
 using KernelLoadStartModuleFn = uint32_t (*)(const char *, size_t, const void *, uint32_t, void *, void *);
+using PadReadFn = int32_t (*)(int32_t, OrbisPadData *, int32_t);
 using PadReadStateFn = int32_t (*)(int32_t, OrbisPadData *);
-using PadSetLightBarFn = int32_t (*)(int32_t, const OrbisPadColor *);
+using PadSetLightBarFn = int32_t (*)(int32_t, OrbisPadColor *);
+using PadResetLightBarFn = int32_t (*)(int32_t);
+
+static volatile uint32_t g_mode = MODE_CINEMATIC;
+static volatile uint32_t g_lastPadHandle = 0xFFFFFFFFu;
+static volatile uint32_t g_hotkeyDown = 0;
+static volatile uint32_t g_hasNativeColor = 0;
+static volatile uint32_t g_nativeColor = 0;
+static volatile uint32_t g_outputColor = 0x06152Fu;
+static volatile uint32_t g_outputInitialized = 0;
+static volatile uint64_t g_lastHotkeyTick = 0;
+static volatile uint64_t g_lastLedTick = 0;
+static uint64_t g_tickFrequency = 1;
+static uint8_t g_gammaLut[256];
+static uint32_t g_colorTablesReady = 0;
 
 static KernelDlsymFn g_dlsym = nullptr;
 static KernelLoadStartModuleFn g_loadStartModule = nullptr;
-static int32_t g_kernelModuleHandle = -1;
 static int32_t g_padModuleHandle = -1;
-#if ORCHROMA_EXPERIMENTAL_FB_READ
-static int32_t g_videoOutModuleHandle = -1;
-#endif
 
-static Detour g_padReadStateDetour;
-static Detour g_padSetLightBarDetour;
-static uint32_t g_padReadStateHooked = 0;
-static uint32_t g_padSetLightBarHooked = 0;
-
-#if ORCHROMA_EXPERIMENTAL_FB_READ
-using VideoOutRegisterBuffersFn = int32_t (*)(int32_t, int32_t, void * const *, int32_t, const OrbisVideoOutBufferAttribute *);
-using VideoOutUnregisterBuffersFn = int32_t (*)(int32_t, int32_t);
-using VideoOutSubmitFlipFn = int32_t (*)(int32_t, int32_t, uint32_t, int64_t);
-
-static Detour g_videoRegisterDetour;
-static Detour g_videoUnregisterDetour;
-static Detour g_videoFlipDetour;
-static uint32_t g_videoRegisterHooked = 0;
-static uint32_t g_videoUnregisterHooked = 0;
-static uint32_t g_videoFlipHooked = 0;
-
-struct VideoOutSlot {
-    int32_t handle;
-    int32_t count;
-    int32_t lastSubmittedIndex;
-    uint32_t width;
-    uint32_t height;
-    uint32_t pixelPitch;
-    int32_t format;
-    int32_t tilingMode;
-    void *buffers[16];
-    uint32_t inUse;
-};
-
-struct FrameDescriptor {
-    const uint8_t *pixels;
-    uint32_t width;
-    uint32_t height;
-    uint32_t pixelPitch;
-    int32_t format;
-    int32_t tilingMode;
-};
-
-static VideoOutSlot g_videoSlots[4];
-static volatile uint32_t g_videoSlotsLock = 0;
-#endif
+static HookRecord g_padReadHook;
+static HookRecord g_padReadStateHook;
+static HookRecord g_padSetLightBarHook;
+static HookRecord g_padResetLightBarHook;
 
 static inline uint32_t AtomicLoad32(const volatile uint32_t *value) {
     return __atomic_load_n(value, __ATOMIC_ACQUIRE);
@@ -153,26 +123,22 @@ static inline uint8_t ClampByte(float value) {
     return (uint8_t)(value + 0.5f);
 }
 
-static uint64_t GetTickFrequency(void) {
-    const uint64_t frequency = sceKernelGetProcessTimeCounterFrequency();
-    return frequency == 0 ? 1 : frequency;
-}
-
-static uint64_t GetTicks(void) {
+static uint64_t NowTicks(void) {
     return sceKernelGetProcessTimeCounter();
 }
 
-#if ORCHROMA_EXPERIMENTAL_FB_READ
 static void InitializeColorTables(void) {
-    if (AtomicLoad32(&g_colorTablesReady)) return;
+    if (g_colorTablesReady) return;
+
+    // A precomputed LED response curve keeps floating-point power calls out
+    // of all controller hooks. The DS4 LED response varies by hardware batch;
+    // this conservative curve is a tunable starting point, not a calibration claim.
     for (uint32_t i = 0; i < 256; ++i) {
         const float linear = (float)i / 255.0f;
-        const float corrected = powf(linear, 1.0f / 2.2f) * 255.0f;
-        g_gammaLut[i] = ClampByte(corrected);
+        g_gammaLut[i] = ClampByte(powf(linear, 1.0f / 2.2f) * 255.0f);
     }
-    AtomicStore32(&g_colorTablesReady, 1);
+    g_colorTablesReady = 1;
 }
-#endif
 
 static Hsv RgbToHsv(const Rgb8 &color) {
     const float r = (float)color.r / 255.0f;
@@ -183,13 +149,13 @@ static Hsv RgbToHsv(const Rgb8 &color) {
     const float delta = maxValue - minValue;
 
     Hsv hsv;
-    hsv.v = maxValue;
-    hsv.s = (maxValue <= 0.0001f) ? 0.0f : (delta / maxValue);
     hsv.h = 0.0f;
+    hsv.s = maxValue <= 0.0001f ? 0.0f : delta / maxValue;
+    hsv.v = maxValue;
 
     if (delta > 0.0001f) {
         if (maxValue == r) {
-            hsv.h = 60.0f * fmodf(((g - b) / delta), 6.0f);
+            hsv.h = 60.0f * fmodf((g - b) / delta, 6.0f);
         } else if (maxValue == g) {
             hsv.h = 60.0f * (((b - r) / delta) + 2.0f);
         } else {
@@ -204,14 +170,16 @@ static Rgb8 HsvToRgb(const Hsv &hsv) {
     const float c = hsv.v * hsv.s;
     const float x = c * (1.0f - fabsf(fmodf(hsv.h / 60.0f, 2.0f) - 1.0f));
     const float m = hsv.v - c;
-    float r = 0.0f, g = 0.0f, b = 0.0f;
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
 
-    if (hsv.h < 60.0f)      { r = c; g = x; }
+    if (hsv.h < 60.0f)       { r = c; g = x; }
     else if (hsv.h < 120.0f) { r = x; g = c; }
     else if (hsv.h < 180.0f) { g = c; b = x; }
     else if (hsv.h < 240.0f) { g = x; b = c; }
     else if (hsv.h < 300.0f) { r = x; b = c; }
-    else                     { r = c; b = x; }
+    else                    { r = c; b = x; }
 
     Rgb8 result;
     result.r = ClampByte((r + m) * 255.0f);
@@ -220,23 +188,47 @@ static Rgb8 HsvToRgb(const Hsv &hsv) {
     return result;
 }
 
-#if ORCHROMA_EXPERIMENTAL_FB_READ
+static Rgb8 EnhanceNativeColor(const Rgb8 &input, uint32_t mode) {
+    Hsv hsv = RgbToHsv(input);
+
+    // Keep neutral game colours neutral; boost genuinely coloured effects.
+    if (hsv.s >= 0.075f) {
+        const float saturationScale = mode == MODE_VIVID ? 1.55f : 1.18f;
+        hsv.s *= saturationScale;
+        if (hsv.s > 1.0f) hsv.s = 1.0f;
+    }
+
+    const float valueScale = mode == MODE_VIVID ? 1.06f : 0.94f;
+    hsv.v *= valueScale;
+    if (hsv.v > 1.0f) hsv.v = 1.0f;
+    return HsvToRgb(hsv);
+}
+
+static Rgb8 MidnightBreathingColor(uint64_t nowTicks) {
+    const uint64_t frequency = g_tickFrequency == 0 ? 1 : g_tickFrequency;
+    const uint64_t period = frequency > UINT64_MAX / 5u ? UINT64_MAX : frequency * 5u;
+    const uint64_t phaseTicks = period == 0 ? 0 : (nowTicks % period);
+    const float phase = period == 0 ? 0.0f : (float)phaseTicks / (float)period;
+    const float triangle = phase < 0.5f ? phase * 2.0f : (1.0f - phase) * 2.0f;
+    const float brightness = 0.14f + (0.34f * triangle);
+
+    Rgb8 color;
+    color.r = ClampByte(5.0f * brightness);
+    color.g = ClampByte(15.0f * brightness);
+    color.b = ClampByte(62.0f * brightness);
+    return color;
+}
+
+static bool IsNearBlack(const Rgb8 &color) {
+    return color.r <= kBlackThreshold && color.g <= kBlackThreshold && color.b <= kBlackThreshold;
+}
+
 static Rgb8 ApplyGamma(const Rgb8 &input) {
     Rgb8 result;
     result.r = g_gammaLut[input.r];
     result.g = g_gammaLut[input.g];
     result.b = g_gammaLut[input.b];
     return result;
-}
-#endif
-
-static Rgb8 BoostSaturation(const Rgb8 &input, float saturationScale, float valueScale) {
-    Hsv hsv = RgbToHsv(input);
-    hsv.s *= saturationScale;
-    if (hsv.s > 1.0f) hsv.s = 1.0f;
-    hsv.v *= valueScale;
-    if (hsv.v > 1.0f) hsv.v = 1.0f;
-    return HsvToRgb(hsv);
 }
 
 static void NotifyText(const char *message) {
@@ -246,49 +238,27 @@ static void NotifyText(const char *message) {
     memset(&request, 0, sizeof(request));
     request.type = NotificationRequest;
     request.targetId = -1;
-    request.unk3 = 0;
     request.useIconImageUri = 1;
-
     strncpy(request.message, message, sizeof(request.message) - 1);
-    strncpy(request.iconUri, kSystemIcon, sizeof(request.iconUri) - 1);
+    strncpy(request.iconUri, kPluginIcon, sizeof(request.iconUri) - 1);
     sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
 }
 
-static void NotifyCurrentMode(uint32_t mode) {
-    switch (mode) {
-        case MODE_CINEMATIC:
-            NotifyText("OrbisChroma Pro: Cinematic Smart Ambilight");
-            break;
-        case MODE_VIVID:
-            NotifyText("OrbisChroma Pro: Vivid Action Mode");
-            break;
-        default:
-            NotifyText("OrbisChroma Pro: OFF - native lightbar restored");
-            break;
+static void NotifyMode(uint32_t mode) {
+    if (mode == MODE_CINEMATIC) {
+        NotifyText("OrbisChroma Pro: Cinematic Mode");
+    } else if (mode == MODE_VIVID) {
+        NotifyText("OrbisChroma Pro: Vivid Action Mode");
+    } else {
+        NotifyText("OrbisChroma Pro: OFF - native lightbar");
     }
 }
 
 static bool ResolveKernelFunctions(void) {
-    OrbisKernelModuleInfoEx moduleInfo;
-    memset(&moduleInfo, 0, sizeof(moduleInfo));
-    moduleInfo.size = sizeof(moduleInfo);
-
-    if (sceKernelGetModuleInfoFromAddr((void *)&sceKernelDlsym, 0, &moduleInfo) == 0 && moduleInfo.id > 0) {
-        g_kernelModuleHandle = moduleInfo.id;
-        void *resolved = nullptr;
-        if (sceKernelDlsym(g_kernelModuleHandle, "sceKernelDlsym", &resolved) == 0 && resolved != nullptr) {
-            g_dlsym = reinterpret_cast<KernelDlsymFn>(resolved);
-        }
-        resolved = nullptr;
-        if (sceKernelDlsym(g_kernelModuleHandle, "sceKernelLoadStartModule", &resolved) == 0 && resolved != nullptr) {
-            g_loadStartModule = reinterpret_cast<KernelLoadStartModuleFn>(resolved);
-        }
-    }
-
-    // The imported libkernel symbols are the bootstrap fallback if a firmware
-    // does not expose its module metadata through the public OpenOrbis headers.
-    if (g_dlsym == nullptr) g_dlsym = &sceKernelDlsym;
-    if (g_loadStartModule == nullptr) g_loadStartModule = &sceKernelLoadStartModule;
+    // These imported libkernel exports bootstrap dlsym-based resolution of
+    // optional system-library entry points. No firmware offsets are used.
+    g_dlsym = &sceKernelDlsym;
+    g_loadStartModule = &sceKernelLoadStartModule;
     return g_dlsym != nullptr && g_loadStartModule != nullptr;
 }
 
@@ -298,453 +268,317 @@ static int32_t LoadSystemModule(const char *moduleName) {
     char path[256];
     const char *sandbox = sceKernelGetFsSandboxRandomWord();
     if (sandbox != nullptr && sandbox[0] != '\0') {
-        snprintf(path, sizeof(path), "/%s/common/lib/%s", sandbox, moduleName);
-        const int32_t sandboxHandle = (int32_t)g_loadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
-        if (sandboxHandle > 0) return sandboxHandle;
+        const int written = snprintf(path, sizeof(path), "/%s/common/lib/%s", sandbox, moduleName);
+        if (written > 0 && (size_t)written < sizeof(path)) {
+            const int32_t handle = (int32_t)g_loadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
+            if (handle > 0) return handle;
+        }
     }
 
-    snprintf(path, sizeof(path), "/system/common/lib/%s", moduleName);
-    const int32_t systemHandle = (int32_t)g_loadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
-    return systemHandle > 0 ? systemHandle : -1;
+    const int written = snprintf(path, sizeof(path), "/system/common/lib/%s", moduleName);
+    if (written <= 0 || (size_t)written >= sizeof(path)) return -1;
+    const int32_t handle = (int32_t)g_loadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
+    return handle > 0 ? handle : -1;
 }
 
 static bool ResolveSymbol(int32_t moduleHandle, const char *symbolName, void **symbolAddress) {
-    if (moduleHandle <= 0 || symbolName == nullptr || symbolAddress == nullptr || g_dlsym == nullptr) return false;
-    *symbolAddress = nullptr;
-    if (g_dlsym(moduleHandle, symbolName, symbolAddress) < 0) return false;
-    return *symbolAddress != nullptr;
-}
-
-static bool InstallDetour(Detour *detour, void *target, void *hook) {
-    if (detour == nullptr || target == nullptr || hook == nullptr) return false;
-    Detour_Construct(detour, DetourMode_x64);
-    void *stub = Detour_DetourFunction(detour, (uint64_t)target, hook);
-    if (stub == nullptr) {
-        if (detour->StubPtr != nullptr) Detour_Destroy(detour);
+    if (moduleHandle <= 0 || symbolName == nullptr || symbolAddress == nullptr || g_dlsym == nullptr) {
         return false;
     }
-    return true;
+
+    *symbolAddress = nullptr;
+    const int32_t result = g_dlsym(moduleHandle, symbolName, symbolAddress);
+    return result >= 0 && *symbolAddress != nullptr;
 }
 
-static void RestoreDetour(Detour *detour) {
-    if (detour != nullptr && detour->StubPtr != nullptr) {
-        Detour_Destroy(detour);
+static void ReleaseDetourStorage(HookRecord *record, bool restoreCode) {
+    if (record == nullptr) return;
+
+    Detour *detour = &record->detour;
+    if (restoreCode && record->installed && detour->StubPtr != nullptr) {
+        Detour_RestoreFunction(detour);
+        if (record->target != nullptr && record->patchedSize != 0) {
+            // The SDK detour helper changes the target page to RWX. Restore the
+            // protection observed before installing this hook.
+            sceKernelMprotect(record->target, record->patchedSize, record->originalProtection);
+        }
     }
+
+    if (detour->StubPtr != nullptr && detour->StubSize != 0) {
+        sceKernelMunmap(detour->StubPtr, detour->StubSize);
+    }
+    if (detour->TrampolinePtr != nullptr) {
+        sceKernelMunmap(detour->TrampolinePtr, sizeof(detour->JumpInstructions64));
+    }
+    memset(record, 0, sizeof(*record));
+}
+
+static bool InstallDetour(HookRecord *record, void *target, void *hook) {
+    if (record == nullptr || target == nullptr || hook == nullptr) return false;
+    memset(record, 0, sizeof(*record));
+
+    void *regionStart = nullptr;
+    void *regionEnd = nullptr;
+    int32_t protection = 0;
+    if (sceKernelQueryMemoryProtection(target, &regionStart, &regionEnd, &protection) < 0) {
+        return false;
+    }
+    if (regionStart == nullptr || regionEnd == nullptr || (uintptr_t)regionEnd <= (uintptr_t)target) {
+        return false;
+    }
+
+    Detour_Construct(&record->detour, DetourMode_x64);
+    void *stub = Detour_DetourFunction(&record->detour, (uint64_t)target, hook);
+    if (stub == nullptr) {
+        // A failed SDK detour may already have allocated its trampoline page.
+        ReleaseDetourStorage(record, false);
+        return false;
+    }
+
+    record->target = target;
+    record->patchedSize = record->detour.StubSize > sizeof(record->detour.JumpInstructions64)
+        ? record->detour.StubSize - sizeof(record->detour.JumpInstructions64) : 0;
+    record->originalProtection = protection;
+    record->installed = 1;
+    return record->patchedSize >= sizeof(record->detour.JumpInstructions64);
+}
+
+static int32_t OriginalPadRead(int32_t handle, OrbisPadData *data, int32_t count) {
+    if (g_padReadHook.detour.StubPtr == nullptr) return -1;
+    const PadReadFn original = reinterpret_cast<PadReadFn>(g_padReadHook.detour.StubPtr);
+    return original(handle, data, count);
 }
 
 static int32_t OriginalPadReadState(int32_t handle, OrbisPadData *data) {
-    if (g_padReadStateDetour.StubPtr == nullptr) return -1;
-    const PadReadStateFn original = reinterpret_cast<PadReadStateFn>(g_padReadStateDetour.StubPtr);
+    if (g_padReadStateHook.detour.StubPtr == nullptr) return -1;
+    const PadReadStateFn original = reinterpret_cast<PadReadStateFn>(g_padReadStateHook.detour.StubPtr);
     return original(handle, data);
 }
 
-static int32_t OriginalPadSetLightBar(int32_t handle, const OrbisPadColor *color) {
-    if (g_padSetLightBarDetour.StubPtr == nullptr) return -1;
-    const PadSetLightBarFn original = reinterpret_cast<PadSetLightBarFn>(g_padSetLightBarDetour.StubPtr);
+static int32_t OriginalPadSetLightBar(int32_t handle, OrbisPadColor *color) {
+    if (g_padSetLightBarHook.detour.StubPtr == nullptr) return -1;
+    const PadSetLightBarFn original = reinterpret_cast<PadSetLightBarFn>(g_padSetLightBarHook.detour.StubPtr);
     return original(handle, color);
 }
 
-static void RestoreNativeLightBar(int32_t handle) {
-    if (!AtomicLoad32(&g_hasNativeColor) || handle < 0) return;
-    const Rgb8 native = UnpackRgb(AtomicLoad32(&g_lastNativeColor));
-    const OrbisPadColor color = { native.r, native.g, native.b, 0 };
-    OriginalPadSetLightBar(handle, &color);
+static int32_t OriginalPadResetLightBar(int32_t handle) {
+    if (g_padResetLightBarHook.detour.StubPtr == nullptr) return -1;
+    const PadResetLightBarFn original = reinterpret_cast<PadResetLightBarFn>(g_padResetLightBarHook.detour.StubPtr);
+    return original(handle);
 }
 
-static Rgb8 MidnightBreathingColor(uint64_t nowTicks) {
-    const uint64_t frequency = GetTickFrequency();
-    const uint64_t period = (frequency > UINT64_MAX / 5u) ? UINT64_MAX : frequency * 5u;
-    const uint64_t phaseTicks = period == 0 ? 0 : (nowTicks % period);
-    const float phase = period == 0 ? 0.0f : (float)phaseTicks / (float)period;
-    const float triangle = (phase < 0.5f) ? (phase * 2.0f) : ((1.0f - phase) * 2.0f);
-    const float brightness = 0.17f + (0.36f * triangle);
+static void RestoreNativeLightBar(int32_t handle) {
+    if (handle < 0) return;
 
-    Rgb8 color;
-    color.r = ClampByte(7.0f * brightness);
-    color.g = ClampByte(18.0f * brightness);
-    color.b = ClampByte(66.0f * brightness);
-    return color;
+    if (AtomicLoad32(&g_hasNativeColor)) {
+        const Rgb8 native = UnpackRgb(AtomicLoad32(&g_nativeColor));
+        OrbisPadColor color = { native.r, native.g, native.b, 0 };
+        OriginalPadSetLightBar(handle, &color);
+    } else if (g_padResetLightBarHook.installed) {
+        OriginalPadResetLightBar(handle);
+    }
 }
 
 static void ApplyCurrentLedColor(int32_t handle, uint64_t nowTicks) {
-    const uint32_t mode = AtomicLoad32(&g_mode);
-    if (mode == MODE_OFF || handle < 0 || g_padSetLightBarDetour.StubPtr == nullptr) return;
+    if (handle < 0 || AtomicLoad32(&g_mode) == MODE_OFF || g_padSetLightBarHook.detour.StubPtr == nullptr) {
+        return;
+    }
 
-    const uint64_t frequency = GetTickFrequency();
-    const uint64_t lastApply = AtomicLoad64(&g_lastLedTick);
-    const uint64_t interval = frequency / 30u;
-    if (lastApply != 0 && nowTicks >= lastApply && (nowTicks - lastApply) < interval) return;
+    const uint64_t frequency = g_tickFrequency == 0 ? 1 : g_tickFrequency;
+    const uint64_t interval = frequency / kLedUpdateHz;
+    const uint64_t previousTick = AtomicLoad64(&g_lastLedTick);
+    if (previousTick != 0 && nowTicks >= previousTick && (nowTicks - previousTick) < interval) {
+        return;
+    }
     AtomicStore64(&g_lastLedTick, nowTicks);
 
-    Rgb8 output;
-    if (AtomicLoad32(&g_hasFrame) && !AtomicLoad32(&g_blackFrame)) {
-        output = UnpackRgb(AtomicLoad32(&g_targetColor));
+    const uint32_t mode = AtomicLoad32(&g_mode);
+    Rgb8 target;
+    const bool hasNative = AtomicLoad32(&g_hasNativeColor) != 0;
+    const Rgb8 native = UnpackRgb(AtomicLoad32(&g_nativeColor));
+    const bool useIdlePulse = !hasNative || IsNearBlack(native);
+
+    if (useIdlePulse) {
+        target = MidnightBreathingColor(nowTicks);
     } else {
-        output = MidnightBreathingColor(nowTicks);
+        target = EnhanceNativeColor(native, mode);
     }
 
-    if (mode == MODE_VIVID) {
-        output = BoostSaturation(output, 1.42f, 1.12f);
+    Rgb8 output = target;
+    if (AtomicLoad32(&g_outputInitialized)) {
+        const Rgb8 previous = UnpackRgb(AtomicLoad32(&g_outputColor));
+        const int dr = abs((int)target.r - (int)previous.r);
+        const int dg = abs((int)target.g - (int)previous.g);
+        const int db = abs((int)target.b - (int)previous.b);
+        const int delta = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+
+        float alpha;
+        if (mode == MODE_VIVID) alpha = 0.92f;
+        else if (delta >= 88) alpha = 0.88f; // flash / abrupt game-lightbar transition
+        else if (useIdlePulse) alpha = 0.22f;
+        else alpha = 0.12f;                  // slower cinematic fade
+
+        output.r = ClampByte((float)previous.r + ((float)target.r - (float)previous.r) * alpha);
+        output.g = ClampByte((float)previous.g + ((float)target.g - (float)previous.g) * alpha);
+        output.b = ClampByte((float)previous.b + ((float)target.b - (float)previous.b) * alpha);
+    } else {
+        AtomicStore32(&g_outputInitialized, 1);
     }
 
-    const OrbisPadColor led = { output.r, output.g, output.b, 0 };
-    OriginalPadSetLightBar(handle, &led);
+    AtomicStore32(&g_outputColor, PackRgb(output));
+    const Rgb8 ledOutput = ApplyGamma(output);
+    OrbisPadColor color = { ledOutput.r, ledOutput.g, ledOutput.b, 0 };
+    OriginalPadSetLightBar(handle, &color);
 }
 
 static void CycleMode(int32_t handle) {
     uint32_t mode = AtomicLoad32(&g_mode);
-    mode = (mode >= MODE_OFF) ? MODE_CINEMATIC : (mode + 1u);
+    mode = mode >= MODE_OFF ? MODE_CINEMATIC : mode + 1u;
     AtomicStore32(&g_mode, mode);
+    AtomicStore64(&g_lastLedTick, 0);
+    AtomicStore32(&g_outputInitialized, 0);
 
     if (mode == MODE_OFF) {
         RestoreNativeLightBar(handle);
     } else {
-        AtomicStore64(&g_lastLedTick, 0);
-        ApplyCurrentLedColor(handle, GetTicks());
+        ApplyCurrentLedColor(handle, NowTicks());
     }
-    NotifyCurrentMode(mode);
+    NotifyMode(mode);
 }
 
-static void UpdateHotkeyAndLed(int32_t handle, const OrbisPadData *data) {
-    if (data == nullptr) return;
+static void ProcessPadSample(int32_t handle, const OrbisPadData *data) {
+    if (handle < 0 || data == nullptr) return;
     AtomicStore32(&g_lastPadHandle, (uint32_t)handle);
 
     const uint32_t required = ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_TOUCH_PAD;
     const bool pressed = (data->buttons & required) == required;
-    const uint32_t wasDown = AtomicLoad32(&g_hotkeyWasDown);
-    const uint64_t now = GetTicks();
-    const uint64_t frequency = GetTickFrequency();
-    const uint64_t debounce = (frequency / 2u);
+    const uint32_t wasDown = __atomic_exchange_n(&g_hotkeyDown, pressed ? 1u : 0u, __ATOMIC_ACQ_REL);
 
-    if (pressed && !wasDown) {
-        const uint64_t lastToggle = AtomicLoad64(&g_lastHotkeyTick);
-        if (lastToggle == 0 || now < lastToggle || (now - lastToggle) >= debounce) {
+    if (pressed && wasDown == 0) {
+        const uint64_t now = NowTicks();
+        const uint64_t previous = AtomicLoad64(&g_lastHotkeyTick);
+        const uint64_t debounce = (g_tickFrequency * kModeDebounceMs) / 1000u;
+        if (previous == 0 || now < previous || (now - previous) >= debounce) {
             AtomicStore64(&g_lastHotkeyTick, now);
             CycleMode(handle);
         }
     }
-    AtomicStore32(&g_hotkeyWasDown, pressed ? 1u : 0u);
 
     if (AtomicLoad32(&g_mode) != MODE_OFF) {
-        ApplyCurrentLedColor(handle, now);
+        ApplyCurrentLedColor(handle, NowTicks());
     }
+}
+
+static int32_t PadReadHook(int32_t handle, OrbisPadData *data, int32_t count) {
+    const int32_t result = OriginalPadRead(handle, data, count);
+    if (result > 0 && data != nullptr && count > 0 && count <= (int32_t)kMaxPadReadCount) {
+        const int32_t available = result < count ? result : count;
+        for (int32_t i = 0; i < available; ++i) {
+            ProcessPadSample(handle, &data[i]);
+        }
+    }
+    return result;
 }
 
 static int32_t PadReadStateHook(int32_t handle, OrbisPadData *data) {
     const int32_t result = OriginalPadReadState(handle, data);
     if (result == 0 && data != nullptr) {
-        UpdateHotkeyAndLed(handle, data);
+        ProcessPadSample(handle, data);
     }
     return result;
 }
 
-static int32_t PadSetLightBarHook(int32_t handle, const OrbisPadColor *color) {
+static int32_t PadSetLightBarHook(int32_t handle, OrbisPadColor *color) {
     if (color == nullptr) return OriginalPadSetLightBar(handle, color);
 
     const Rgb8 native = { color->r, color->g, color->b };
-    AtomicStore32(&g_lastNativeColor, PackRgb(native));
+    AtomicStore32(&g_nativeColor, PackRgb(native));
     AtomicStore32(&g_hasNativeColor, 1);
-    AtomicStore32(&g_lastPadHandle, (uint32_t)handle);
+    if (handle >= 0) AtomicStore32(&g_lastPadHandle, (uint32_t)handle);
 
     if (AtomicLoad32(&g_mode) == MODE_OFF) {
         return OriginalPadSetLightBar(handle, color);
     }
 
-    ApplyCurrentLedColor(handle, GetTicks());
+    ApplyCurrentLedColor(handle, NowTicks());
     return 0;
 }
 
-#if ORCHROMA_EXPERIMENTAL_FB_READ
-static bool TryLockVideoSlots(void) {
-    return !__atomic_test_and_set(&g_videoSlotsLock, __ATOMIC_ACQUIRE);
-}
+static int32_t PadResetLightBarHook(int32_t handle) {
+    AtomicStore32(&g_hasNativeColor, 0);
+    AtomicStore32(&g_outputInitialized, 0);
+    if (handle >= 0) AtomicStore32(&g_lastPadHandle, (uint32_t)handle);
 
-static void UnlockVideoSlots(void) {
-    __atomic_clear(&g_videoSlotsLock, __ATOMIC_RELEASE);
-}
-
-static VideoOutSlot *FindVideoSlotLocked(int32_t handle, bool allocate) {
-    VideoOutSlot *empty = nullptr;
-    for (uint32_t i = 0; i < 4; ++i) {
-        if (g_videoSlots[i].inUse && g_videoSlots[i].handle == handle) return &g_videoSlots[i];
-        if (!g_videoSlots[i].inUse && empty == nullptr) empty = &g_videoSlots[i];
-    }
-    if (allocate && empty != nullptr) {
-        memset(empty, 0, sizeof(*empty));
-        empty->inUse = 1;
-        empty->handle = handle;
-        empty->lastSubmittedIndex = -1;
-        return empty;
-    }
-    return nullptr;
-}
-
-static bool IsReadableRange(const void *address, size_t length) {
-    if (address == nullptr || length == 0) return false;
-    const uintptr_t begin = (uintptr_t)address;
-    if (begin > UINTPTR_MAX - length) return false;
-    const uintptr_t end = begin + length;
-    uintptr_t cursor = begin;
-
-    // Query each contiguous mapping; a failed or unreadable page is rejected.
-    for (uint32_t regionCount = 0; cursor < end && regionCount < 256; ++regionCount) {
-        void *regionStart = nullptr;
-        void *regionEnd = nullptr;
-        int32_t protection = 0;
-        if (sceKernelQueryMemoryProtection((void *)cursor, &regionStart, &regionEnd, &protection) < 0) return false;
-
-        const uintptr_t mappedStart = (uintptr_t)regionStart;
-        const uintptr_t mappedEnd = (uintptr_t)regionEnd;
-        if (mappedStart > cursor || mappedEnd <= cursor || (protection & VM_PROT_READ) == 0) return false;
-        cursor = mappedEnd < end ? mappedEnd : end;
-    }
-    return cursor == end;
-}
-
-static bool IsFrameDescriptorValid(const FrameDescriptor &frame, size_t *totalBytes) {
-    if (frame.pixels == nullptr || totalBytes == nullptr) return false;
-    if (frame.tilingMode != ORBIS_VIDEO_OUT_TILING_MODE_LINEAR) return false;
-    if (frame.format != (int32_t)ORBIS_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB) return false;
-    if (frame.width < 320 || frame.width > 3840) return false;
-    if (frame.height < 200 || frame.height > 2160) return false;
-    if (frame.pixelPitch < frame.width || frame.pixelPitch > 8192) return false;
-
-    const uint64_t rowBytes = (uint64_t)frame.pixelPitch * 4u;
-    const uint64_t byteCount = rowBytes * (uint64_t)frame.height;
-    if (rowBytes < (uint64_t)frame.width * 4u || byteCount == 0 || byteCount > (64u * 1024u * 1024u)) return false;
-    if (byteCount > SIZE_MAX) return false;
-
-    *totalBytes = (size_t)byteCount;
-    return true;
-}
-
-static bool TryAcquireSampleSlot(uint64_t nowTicks, uint64_t frequency) {
-    const uint64_t interval = frequency / 30u;
-    uint64_t previous = AtomicLoad64(&g_lastSampleTick);
-    for (;;) {
-        if (previous != 0 && nowTicks >= previous && (nowTicks - previous) < interval) return false;
-        if (__atomic_compare_exchange_n(&g_lastSampleTick, &previous, nowTicks, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            return true;
-        }
-    }
-}
-
-static void ProcessFrame(const FrameDescriptor &frame) {
-    size_t totalBytes = 0;
-    if (!IsFrameDescriptorValid(frame, &totalBytes)) return;
-    if (!IsReadableRange(frame.pixels, totalBytes)) return;
-
-    float sumR = 0.0f;
-    float sumG = 0.0f;
-    float sumB = 0.0f;
-    float totalWeight = 0.0f;
-    uint32_t accepted = 0;
-
-    // Sparse 8x5 sampling over the central 70% of the image.
-    for (uint32_t row = 0; row < 5; ++row) {
-        const float yf = 0.15f + (((float)row + 0.5f) * 0.70f / 5.0f);
-        const uint32_t y = (uint32_t)(yf * (float)frame.height);
-        for (uint32_t column = 0; column < 8; ++column) {
-            const float xf = 0.15f + (((float)column + 0.5f) * 0.70f / 8.0f);
-            const uint32_t x = (uint32_t)(xf * (float)frame.width);
-            if (x >= frame.width || y >= frame.height) continue;
-
-            const uint64_t offset = ((uint64_t)y * (uint64_t)frame.pixelPitch + x) * 4u;
-            if (offset + 4u > totalBytes) continue;
-            const volatile uint8_t *pixel = frame.pixels + offset;
-
-            // A8B8G8R8 on the supported little-endian surface is R,G,B,A in memory.
-            const Rgb8 sample = { pixel[0], pixel[1], pixel[2] };
-            const Hsv hsv = RgbToHsv(sample);
-            if (hsv.v < 0.045f) continue;
-
-            float weight = (1.0f + (4.0f * hsv.s)) * (0.25f + (0.75f * hsv.v));
-            if (hsv.s < 0.10f) weight *= 0.08f;
-            sumR += ((float)sample.r / 255.0f) * weight;
-            sumG += ((float)sample.g / 255.0f) * weight;
-            sumB += ((float)sample.b / 255.0f) * weight;
-            totalWeight += weight;
-            ++accepted;
-        }
+    if (AtomicLoad32(&g_mode) == MODE_OFF) {
+        return OriginalPadResetLightBar(handle);
     }
 
-    AtomicStore32(&g_hasFrame, 1);
-    if (accepted == 0 || totalWeight <= 0.0001f) {
-        AtomicStore32(&g_blackFrame, 1);
-        return;
-    }
-
-    AtomicStore32(&g_blackFrame, 0);
-    Rgb8 average;
-    average.r = ClampByte((sumR / totalWeight) * 255.0f);
-    average.g = ClampByte((sumG / totalWeight) * 255.0f);
-    average.b = ClampByte((sumB / totalWeight) * 255.0f);
-
-    const uint32_t mode = AtomicLoad32(&g_mode);
-    average = BoostSaturation(average, mode == MODE_VIVID ? 1.55f : 1.16f, 0.92f);
-    average = ApplyGamma(average);
-
-    const int deltaR = abs((int)average.r - (int)g_smoothedColor.r);
-    const int deltaG = abs((int)average.g - (int)g_smoothedColor.g);
-    const int deltaB = abs((int)average.b - (int)g_smoothedColor.b);
-    const int maxDelta = (deltaR > deltaG) ? ((deltaR > deltaB) ? deltaR : deltaB) : ((deltaG > deltaB) ? deltaG : deltaB);
-
-    float alpha;
-    if (mode == MODE_VIVID) alpha = 0.94f;
-    else if (maxDelta >= 96) alpha = 0.90f;
-    else if (maxDelta >= 40) alpha = 0.38f;
-    else alpha = 0.13f;
-
-    g_smoothedColor.r = ClampByte((float)g_smoothedColor.r + (((float)average.r - (float)g_smoothedColor.r) * alpha));
-    g_smoothedColor.g = ClampByte((float)g_smoothedColor.g + (((float)average.g - (float)g_smoothedColor.g) * alpha));
-    g_smoothedColor.b = ClampByte((float)g_smoothedColor.b + (((float)average.b - (float)g_smoothedColor.b) * alpha));
-    AtomicStore32(&g_targetColor, PackRgb(g_smoothedColor));
+    ApplyCurrentLedColor(handle, NowTicks());
+    return 0;
 }
-
-static int32_t VideoOutRegisterBuffersHook(int32_t handle, int32_t startIndex, void * const *buffers, int32_t bufferCount, const OrbisVideoOutBufferAttribute *attribute) {
-    using Function = VideoOutRegisterBuffersFn;
-    const Function original = reinterpret_cast<Function>(g_videoRegisterDetour.StubPtr);
-    if (original == nullptr) return -1;
-
-    const int32_t result = original(handle, startIndex, buffers, bufferCount, attribute);
-    if (result < 0 || buffers == nullptr || attribute == nullptr || bufferCount <= 0 || startIndex < 0) return result;
-    if (bufferCount > 16 || startIndex > 15 || (startIndex + bufferCount) > 16) return result;
-    if (!TryLockVideoSlots()) return result;
-
-    VideoOutSlot *slot = FindVideoSlotLocked(handle, true);
-    if (slot != nullptr) {
-        slot->width = attribute->width;
-        slot->height = attribute->height;
-        slot->pixelPitch = attribute->pixelPitch;
-        slot->format = attribute->format;
-        slot->tilingMode = attribute->tmode;
-        const int32_t newCount = startIndex + bufferCount;
-        if (newCount > slot->count) slot->count = newCount;
-        for (int32_t i = 0; i < bufferCount; ++i) slot->buffers[startIndex + i] = buffers[i];
-    }
-    UnlockVideoSlots();
-    return result;
-}
-
-static int32_t VideoOutUnregisterBuffersHook(int32_t handle, int32_t startIndex) {
-    using Function = VideoOutUnregisterBuffersFn;
-    const Function original = reinterpret_cast<Function>(g_videoUnregisterDetour.StubPtr);
-    if (original == nullptr) return -1;
-    const int32_t result = original(handle, startIndex);
-    if (result >= 0 && TryLockVideoSlots()) {
-        VideoOutSlot *slot = FindVideoSlotLocked(handle, false);
-        if (slot != nullptr) {
-            memset(slot, 0, sizeof(*slot));
-            slot->lastSubmittedIndex = -1;
-        }
-        UnlockVideoSlots();
-    }
-    return result;
-}
-
-static int32_t VideoOutSubmitFlipHook(int32_t handle, int32_t bufferIndex, uint32_t flipMode, int64_t flipArg) {
-    using Function = VideoOutSubmitFlipFn;
-    const Function original = reinterpret_cast<Function>(g_videoFlipDetour.StubPtr);
-    if (original == nullptr) return -1;
-
-    const int32_t result = original(handle, bufferIndex, flipMode, flipArg);
-    if (result < 0 || bufferIndex < 0 || bufferIndex > 15) return result;
-
-    FrameDescriptor frame;
-    memset(&frame, 0, sizeof(frame));
-    bool shouldSample = false;
-
-    if (TryLockVideoSlots()) {
-        VideoOutSlot *slot = FindVideoSlotLocked(handle, false);
-        if (slot != nullptr) {
-            const int32_t previousIndex = slot->lastSubmittedIndex;
-            if (previousIndex >= 0 && previousIndex < slot->count && previousIndex < 16 && slot->buffers[previousIndex] != nullptr) {
-                frame.pixels = reinterpret_cast<const uint8_t *>(slot->buffers[previousIndex]);
-                frame.width = slot->width;
-                frame.height = slot->height;
-                frame.pixelPitch = slot->pixelPitch;
-                frame.format = slot->format;
-                frame.tilingMode = slot->tilingMode;
-                shouldSample = true;
-            }
-            slot->lastSubmittedIndex = bufferIndex;
-        }
-        UnlockVideoSlots();
-    }
-
-    if (shouldSample) {
-        const uint64_t now = GetTicks();
-        const uint64_t frequency = GetTickFrequency();
-        if (TryAcquireSampleSlot(now, frequency)) ProcessFrame(frame);
-    }
-    return result;
-}
-#endif
 
 static bool InstallPadHooks(void) {
+    void *readAddress = nullptr;
     void *readStateAddress = nullptr;
     void *setLightBarAddress = nullptr;
+    void *resetLightBarAddress = nullptr;
 
-    if (!ResolveSymbol(g_padModuleHandle, "scePadReadState", &readStateAddress)) return false;
-    if (!ResolveSymbol(g_padModuleHandle, "scePadSetLightBar", &setLightBarAddress)) return false;
-
-    if (!InstallDetour(&g_padReadStateDetour, readStateAddress, (void *)&PadReadStateHook)) return false;
-    g_padReadStateHooked = 1;
-
-    if (!InstallDetour(&g_padSetLightBarDetour, setLightBarAddress, (void *)&PadSetLightBarHook)) {
-        RestoreDetour(&g_padReadStateDetour);
-        g_padReadStateHooked = 0;
+    const bool haveRead = ResolveSymbol(g_padModuleHandle, "scePadRead", &readAddress);
+    const bool haveReadState = ResolveSymbol(g_padModuleHandle, "scePadReadState", &readStateAddress);
+    if (!ResolveSymbol(g_padModuleHandle, "scePadSetLightBar", &setLightBarAddress)) {
         return false;
     }
-    g_padSetLightBarHooked = 1;
+    const bool haveReset = ResolveSymbol(g_padModuleHandle, "scePadResetLightBar", &resetLightBarAddress);
+
+    if (!InstallDetour(&g_padSetLightBarHook, setLightBarAddress, (void *)&PadSetLightBarHook)) {
+        return false;
+    }
+
+    if (haveRead) {
+        InstallDetour(&g_padReadHook, readAddress, (void *)&PadReadHook);
+    }
+    if (haveReadState) {
+        InstallDetour(&g_padReadStateHook, readStateAddress, (void *)&PadReadStateHook);
+    }
+    if (haveReset) {
+        InstallDetour(&g_padResetLightBarHook, resetLightBarAddress, (void *)&PadResetLightBarHook);
+    }
+
+    if (!g_padReadHook.installed && !g_padReadStateHook.installed) {
+        ReleaseDetourStorage(&g_padSetLightBarHook, true);
+        ReleaseDetourStorage(&g_padResetLightBarHook, true);
+        return false;
+    }
     return true;
 }
 
-#if ORCHROMA_EXPERIMENTAL_FB_READ
-static bool InstallVideoOutHooks(void) {
-    void *registerAddress = nullptr;
-    void *unregisterAddress = nullptr;
-    void *flipAddress = nullptr;
+static void UninstallPadHooks(void) {
+    // Restore the most recently observed game-requested colour before removing
+    // the lightbar hook, so the title resumes owning the DS4 LED.
+    const int32_t handle = (int32_t)AtomicLoad32(&g_lastPadHandle);
+    if (handle >= 0) RestoreNativeLightBar(handle);
 
-    if (!ResolveSymbol(g_videoOutModuleHandle, "sceVideoOutRegisterBuffers", &registerAddress)) return false;
-    if (!ResolveSymbol(g_videoOutModuleHandle, "sceVideoOutUnregisterBuffers", &unregisterAddress)) return false;
-    if (!ResolveSymbol(g_videoOutModuleHandle, "sceVideoOutSubmitFlip", &flipAddress)) return false;
-
-    if (!InstallDetour(&g_videoRegisterDetour, registerAddress, (void *)&VideoOutRegisterBuffersHook)) return false;
-    g_videoRegisterHooked = 1;
-    if (!InstallDetour(&g_videoUnregisterDetour, unregisterAddress, (void *)&VideoOutUnregisterBuffersHook)) {
-        RestoreDetour(&g_videoRegisterDetour);
-        g_videoRegisterHooked = 0;
-        return false;
-    }
-    g_videoUnregisterHooked = 1;
-    if (!InstallDetour(&g_videoFlipDetour, flipAddress, (void *)&VideoOutSubmitFlipHook)) {
-        RestoreDetour(&g_videoUnregisterDetour);
-        RestoreDetour(&g_videoRegisterDetour);
-        g_videoUnregisterHooked = 0;
-        g_videoRegisterHooked = 0;
-        return false;
-    }
-    g_videoFlipHooked = 1;
-    return true;
+    ReleaseDetourStorage(&g_padResetLightBarHook, true);
+    ReleaseDetourStorage(&g_padSetLightBarHook, true);
+    ReleaseDetourStorage(&g_padReadStateHook, true);
+    ReleaseDetourStorage(&g_padReadHook, true);
 }
-#endif
 
 extern "C" {
 
-ORCHROMA_PUBLIC const char *g_pluginName = "OrbisChromaPro";
-ORCHROMA_PUBLIC const char *g_pluginDesc = "DualShock 4 lightbar color engine";
-ORCHROMA_PUBLIC const char *g_pluginAuth = "OrbisChromaPro contributors";
-ORCHROMA_PUBLIC uint32_t g_pluginVersion = 0x00010000;
+ORCHROMA_EXPORT const char *g_pluginName = "OrbisChromaPro";
+ORCHROMA_EXPORT const char *g_pluginDesc = "Adaptive DualShock 4 lightbar enhancement";
+ORCHROMA_EXPORT const char *g_pluginAuth = "OrbisChromaPro contributors";
+ORCHROMA_EXPORT uint32_t g_pluginVersion = 0x00020000;
 
-ORCHROMA_PUBLIC int32_t plugin_load(int32_t argc, const char *argv[]) {
+ORCHROMA_EXPORT int32_t plugin_load(int32_t argc, const char *argv[]) {
     (void)argc;
     (void)argv;
 
-#if ORCHROMA_EXPERIMENTAL_FB_READ
     InitializeColorTables();
-#endif
+    g_tickFrequency = sceKernelGetProcessTimeCounterFrequency();
+    if (g_tickFrequency == 0) g_tickFrequency = 1;
+
     if (!ResolveKernelFunctions()) {
         NotifyText("OrbisChroma Pro: libkernel resolver unavailable");
         return -1;
@@ -752,52 +586,29 @@ ORCHROMA_PUBLIC int32_t plugin_load(int32_t argc, const char *argv[]) {
 
     g_padModuleHandle = LoadSystemModule("libScePad.sprx");
     if (g_padModuleHandle <= 0) {
-        NotifyText("OrbisChroma Pro: unable to load libScePad");
+        NotifyText("OrbisChroma Pro: could not load libScePad");
         return -1;
     }
 
     if (!InstallPadHooks()) {
         NotifyText("OrbisChroma Pro: controller hook setup failed");
+        UninstallPadHooks();
         return -1;
     }
 
-#if ORCHROMA_EXPERIMENTAL_FB_READ
-    g_videoOutModuleHandle = LoadSystemModule("libSceVideoOut.sprx");
-    if (g_videoOutModuleHandle > 0 && InstallVideoOutHooks()) {
-        NotifyText("OrbisChroma Pro loaded: experimental framebuffer sampling enabled");
-    } else {
-        NotifyText("OrbisChroma Pro loaded: framebuffer adapter unavailable; using idle pulse");
-    }
-#else
-    // The safe default deliberately does not dereference GPU-owned display buffers.
-    NotifyText("OrbisChroma Pro loaded: controller hooks active; framebuffer reads disabled");
-#endif
-
+    AtomicStore32(&g_mode, MODE_CINEMATIC);
+    AtomicStore64(&g_lastLedTick, 0);
+    AtomicStore32(&g_outputInitialized, 0);
+    NotifyText("OrbisChroma Pro loaded: adaptive native-colour mode");
     return 0;
 }
 
-ORCHROMA_PUBLIC int32_t plugin_unload(int32_t argc, const char *argv[]) {
+ORCHROMA_EXPORT int32_t plugin_unload(int32_t argc, const char *argv[]) {
     (void)argc;
     (void)argv;
 
-    const int32_t lastHandle = (int32_t)AtomicLoad32(&g_lastPadHandle);
     AtomicStore32(&g_mode, MODE_OFF);
-    if (lastHandle >= 0) RestoreNativeLightBar(lastHandle);
-
-#if ORCHROMA_EXPERIMENTAL_FB_READ
-    if (g_videoFlipHooked) RestoreDetour(&g_videoFlipDetour);
-    if (g_videoUnregisterHooked) RestoreDetour(&g_videoUnregisterDetour);
-    if (g_videoRegisterHooked) RestoreDetour(&g_videoRegisterDetour);
-    g_videoFlipHooked = 0;
-    g_videoUnregisterHooked = 0;
-    g_videoRegisterHooked = 0;
-#endif
-
-    if (g_padSetLightBarHooked) RestoreDetour(&g_padSetLightBarDetour);
-    if (g_padReadStateHooked) RestoreDetour(&g_padReadStateDetour);
-    g_padSetLightBarHooked = 0;
-    g_padReadStateHooked = 0;
-
+    UninstallPadHooks();
     NotifyText("OrbisChroma Pro unloaded");
     return 0;
 }

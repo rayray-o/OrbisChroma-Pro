@@ -1,15 +1,14 @@
 # OrbisChroma Pro - OpenOrbis PS4 Toolchain + GoldHEN Plugin SDK
-#
-# CI builds OpenOrbis/create-fself separately and installs it in the toolchain.
+# External SDK revisions are pinned by .github/workflows/build.yml.
 
 OO_PS4_TOOLCHAIN ?= /lib/OpenOrbisSDK
 GOLDHEN_SDK ?= $(CURDIR)/deps/GoldHEN_Plugins_SDK
 
 CXX := clang++
 LD := ld.lld
-
 BUILD_DIR := build
 SOURCE := source/main.cpp
+COLOR_HEADER := source/color_engine.h source/pad_read_contract.h
 OBJECT := $(BUILD_DIR)/main.o
 ELF := $(BUILD_DIR)/OrbisChromaPro.elf
 OELF := $(BUILD_DIR)/OrbisChromaPro.oelf
@@ -23,8 +22,7 @@ else
 endif
 CREATE_FSELF := $(OO_PS4_TOOLCHAIN)/bin/$(TOOLCHAIN_PLATFORM)/create-fself
 
-# Static archives must follow the objects that reference them. GoldHEN_Hook
-# itself references kernel/libc symbols, so put its archive before those libs.
+# Static archives must follow the objects that reference them.
 LIBS := -lGoldHEN_Hook -lSceLibcInternal -lkernel -lSceSysmodule -lm
 TARGET_FLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables \
                 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
@@ -38,7 +36,11 @@ LDFLAGS := -m elf_x86_64 -pie --script "$(OO_PS4_TOOLCHAIN)/link.x" \
            -e _init --eh-frame-hdr -L"$(OO_PS4_TOOLCHAIN)/lib" \
            -L"$(GOLDHEN_SDK)" $(LIBS)
 
-.PHONY: all sdk clean verify-tools
+HOST_CXX ?= c++
+HOST_TEST := $(BUILD_DIR)/color_engine_tests
+HOST_TEST_FLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined
+
+.PHONY: all sdk clean verify-tools test
 .DEFAULT_GOAL := all
 .NOTPARALLEL:
 
@@ -47,7 +49,7 @@ all: $(TARGET)
 verify-tools:
 	@test -f "$(OO_PS4_TOOLCHAIN)/link.x" || { echo "ERROR: OpenOrbis linker script missing: $(OO_PS4_TOOLCHAIN)/link.x"; exit 1; }
 	@test -d "$(OO_PS4_TOOLCHAIN)/include/orbis" || { echo "ERROR: OpenOrbis headers missing under $(OO_PS4_TOOLCHAIN)/include/orbis"; exit 1; }
-	@test -x "$(CREATE_FSELF)" || { echo "ERROR: create-fself missing or not executable: $(CREATE_FSELF). Build OpenOrbis/create-fself and install it there before make."; exit 1; }
+	@test -x "$(CREATE_FSELF)" || { echo "ERROR: create-fself missing or not executable: $(CREATE_FSELF)"; exit 1; }
 	@test -f "$(GOLDHEN_SDK)/Makefile" || { echo "ERROR: GoldHEN Plugin SDK Makefile missing: $(GOLDHEN_SDK)/Makefile"; exit 1; }
 	@command -v "$(CXX)" >/dev/null 2>&1 || { echo "ERROR: $(CXX) is not on PATH"; exit 1; }
 	@command -v "$(LD)" >/dev/null 2>&1 || { echo "ERROR: $(LD) is not on PATH"; exit 1; }
@@ -61,8 +63,8 @@ sdk: verify-tools
 $(BUILD_DIR):
 	mkdir -p "$@"
 
-$(OBJECT): $(SOURCE) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c "$<" -o "$@"
+$(OBJECT): $(SOURCE) $(COLOR_HEADER) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c "$(SOURCE)" -o "$@"
 
 -include $(OBJECT:.o=.d)
 
@@ -73,6 +75,12 @@ $(TARGET): sdk $(OBJECT)
 	@test -s "$(OELF)" || { echo "ERROR: create-fself did not produce $(OELF)"; exit 1; }
 	@test -s "$@" || { echo "ERROR: create-fself did not produce $(TARGET)"; exit 1; }
 	@echo "SUCCESS: $(TARGET)"
+
+$(HOST_TEST): tests/color_engine_tests.cpp $(COLOR_HEADER) | $(BUILD_DIR)
+	$(HOST_CXX) $(HOST_TEST_FLAGS) -Isource "$<" -o "$@" -lm
+
+test: $(HOST_TEST)
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./$(HOST_TEST)
 
 clean:
 	rm -rf "$(BUILD_DIR)"

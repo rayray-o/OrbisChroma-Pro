@@ -1,8 +1,6 @@
 # OrbisChroma Pro - OpenOrbis PS4 Toolchain + GoldHEN Plugin SDK
 #
-# The OpenOrbis Docker image supplies the compiler/sysroot, but the current
-# GoldHEN SDK build also requires OpenOrbis/create-fself. CI builds that helper
-# from its pinned upstream source and installs it at the path checked below.
+# CI builds OpenOrbis/create-fself separately and installs it in the toolchain.
 
 OO_PS4_TOOLCHAIN ?= /lib/OpenOrbisSDK
 GOLDHEN_SDK ?= $(CURDIR)/deps/GoldHEN_Plugins_SDK
@@ -25,7 +23,9 @@ else
 endif
 CREATE_FSELF := $(OO_PS4_TOOLCHAIN)/bin/$(TOOLCHAIN_PLATFORM)/create-fself
 
-LIBS := -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule -lm
+# Static archives must follow the objects that reference them. GoldHEN_Hook
+# itself references kernel/libc symbols, so put its archive before those libs.
+LIBS := -lGoldHEN_Hook -lSceLibcInternal -lkernel -lSceSysmodule -lm
 TARGET_FLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables \
                 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
                 -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter \

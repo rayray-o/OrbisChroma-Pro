@@ -8,7 +8,7 @@ OrbisChroma Pro is a GoldHEN userland PRX that enhances the DualShock 4 lightbar
 - Hooks `scePadRead` and `scePadReadState` when available to read the mode hotkey.
 - Intercepts `scePadSetLightBar` and `scePadResetLightBar` to capture the game's requested colour and pass it through the selected enhancement mode.
 - Provides Cinematic, Vivid Action, and OFF modes, colour saturation/brightness processing, gamma lookup, temporal smoothing, and a restrained idle colour when the game has not supplied a usable colour.
-- Restores the last observed native colour when switching OFF or unloading, where the required pad handle and original call are still valid.
+- Writes status messages to the GoldHEN debug log through the SDK's `klog` macro. These are not on-screen PlayStation notifications.
 
 ## Important feature boundary
 
@@ -43,15 +43,17 @@ Use the OpenOrbis Docker image/environment with `OO_PS4_TOOLCHAIN` set to the in
 ```sh
 mkdir -p deps .ci-tools
 git clone https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git deps/GoldHEN_Plugins_SDK
+git -C deps/GoldHEN_Plugins_SDK checkout --detach bcea3c7ef01dac6d7f9f49ebf9e90fe66d86f5f7
 git clone https://github.com/OpenOrbis/create-fself.git deps/create-fself
-cd deps/create-fself/cmd/create-fself
-go build -trimpath -modfile=go-linux.mod -ldflags="-s -w" -o ../../../../.ci-tools/create-fself .
-cd ../../../../
+git -C deps/create-fself checkout --detach f2da6229684ce320f673c06fceac9c218f621788
+(cd deps/create-fself/cmd/create-fself && go build -trimpath -modfile=go-linux.mod -ldflags="-s -w" -o "$PWD/../../../../.ci-tools/create-fself" .)
 install -D -m 0755 .ci-tools/create-fself "$OO_PS4_TOOLCHAIN/bin/linux/create-fself"
 export GOLDHEN_SDK="$PWD/deps/GoldHEN_Plugins_SDK"
 make clean
 make
 ```
+
+The pinned GoldHEN SDK Makefile expects `llvm-ar --format=bsd`. The CI workflow supplies a small compatibility shim when the pinned OpenOrbis image has GNU `ar` but no `llvm-ar`; a manual build environment must provide `llvm-ar` or an equivalent wrapper.
 
 The required build outputs are:
 
@@ -79,18 +81,8 @@ The required build outputs are:
 - No firmware-wide, future-firmware, or zero-crash guarantee is claimed.
 - This is community homebrew software, not Sony-certified software.
 
-## Current project scope (read before treating this as a finished Ambilight)
+## Current project scope
 
-This repository is currently a compact proof-of-concept implementation, not a
-large multi-subsystem release. The runtime implementation is concentrated in
-`source/main.cpp`; the other tracked files are build automation and docs. A
-larger file count would not itself make the plugin more capable. The next
-engineering stage should split the implementation into independently testable
-colour processing, controller hooks, lifecycle/platform, configuration, and
-logging modules, with host-side tests and firmware-specific test records.
+This repository is currently a compact proof-of-concept implementation, not a large multi-subsystem release. The runtime implementation is concentrated in `source/main.cpp`; the other tracked files are build automation and documentation. A larger file count would not itself make the plugin more capable. A future engineering stage should split the implementation into independently testable colour processing, controller hooks, lifecycle/platform, configuration, and logging modules, with host-side tests and firmware-specific test records.
 
-The current runtime feature is **game-requested DS4 lightbar colour
-enhancement**, not screen/HDMI Ambilight. It does not capture or analyse the
-console framebuffer. That feature requires a separately validated capture
-source, safe GPU/CPU synchronisation, and firmware-specific support; it must not
-be claimed as implemented until those pieces exist and are tested on hardware.
+The current runtime feature is **game-requested DS4 lightbar colour enhancement**, not screen/HDMI Ambilight. It does not capture or analyse the console framebuffer. That feature requires a separately validated capture source, safe GPU/CPU synchronisation, and firmware-specific support; it must not be claimed as implemented until those pieces exist and are tested on hardware.

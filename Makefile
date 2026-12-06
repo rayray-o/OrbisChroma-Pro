@@ -8,7 +8,7 @@ CXX := clang++
 LD := ld.lld
 BUILD_DIR := build
 SOURCE := source/main.cpp
-COLOR_HEADER := source/color_engine.h source/pad_read_contract.h
+COLOR_HEADERS := source/color_engine.h source/pad_read_contract.h source/hotkey_contract.h
 OBJECT := $(BUILD_DIR)/main.o
 ELF := $(BUILD_DIR)/OrbisChromaPro.elf
 OELF := $(BUILD_DIR)/OrbisChromaPro.oelf
@@ -63,7 +63,7 @@ sdk: verify-tools
 $(BUILD_DIR):
 	mkdir -p "$@"
 
-$(OBJECT): $(SOURCE) $(COLOR_HEADER) | $(BUILD_DIR)
+$(OBJECT): $(SOURCE) $(COLOR_HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c "$(SOURCE)" -o "$@"
 
 -include $(OBJECT:.o=.d)
@@ -76,7 +76,7 @@ $(TARGET): sdk $(OBJECT)
 	@test -s "$@" || { echo "ERROR: create-fself did not produce $(TARGET)"; exit 1; }
 	@echo "SUCCESS: $(TARGET)"
 
-$(HOST_TEST): tests/color_engine_tests.cpp $(COLOR_HEADER) | $(BUILD_DIR)
+$(HOST_TEST): tests/color_engine_tests.cpp $(COLOR_HEADERS) | $(BUILD_DIR)
 	$(HOST_CXX) $(HOST_TEST_FLAGS) -Isource "$<" -o "$@" -lm
 
 test: $(HOST_TEST)

@@ -78,3 +78,19 @@ The required build outputs are:
 - Module paths, symbol availability, calling conventions, target function prologues, detour coexistence, and lifecycle behaviour need testing on each supported runtime.
 - No firmware-wide, future-firmware, or zero-crash guarantee is claimed.
 - This is community homebrew software, not Sony-certified software.
+
+## Current project scope (read before treating this as a finished Ambilight)
+
+This repository is currently a compact proof-of-concept implementation, not a
+large multi-subsystem release. The runtime implementation is concentrated in
+`source/main.cpp`; the other tracked files are build automation and docs. A
+larger file count would not itself make the plugin more capable. The next
+engineering stage should split the implementation into independently testable
+colour processing, controller hooks, lifecycle/platform, configuration, and
+logging modules, with host-side tests and firmware-specific test records.
+
+The current runtime feature is **game-requested DS4 lightbar colour
+enhancement**, not screen/HDMI Ambilight. It does not capture or analyse the
+console framebuffer. That feature requires a separately validated capture
+source, safe GPU/CPU synchronisation, and firmware-specific support; it must not
+be claimed as implemented until those pieces exist and are tested on hardware.

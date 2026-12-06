@@ -2,26 +2,34 @@ name: Build OrbisChroma Pro
 
 on:
   push:
-    branches: ["**"]
+    branches: ["main"]
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: orbis-chroma-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Build PS4 PRX
     runs-on: ubuntu-latest
     steps:
       - name: Checkout project
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Clone GoldHEN Plugin SDK
         run: |
           mkdir -p deps
           git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git deps/GoldHEN_Plugins_SDK
 
-      - name: Build PRX in official OpenOrbis container
+      - name: Build with OpenOrbis toolchain
+        env:
+          OO_PS4_TOOLCHAIN: /lib/OpenOrbisSDK
+          GOLDHEN_SDK: ${{ github.workspace }}/deps/GoldHEN_Plugins_SDK
         run: |
           docker run --rm --user root \
             --entrypoint /bin/bash \
@@ -29,23 +37,23 @@ jobs:
             -w /workspace \
             -e OO_PS4_TOOLCHAIN=/lib/OpenOrbisSDK \
             -e GOLDHEN_SDK=/workspace/deps/GoldHEN_Plugins_SDK \
-            openorbisofficial/toolchain:latest \
-            -lc 'make'
+            openorbisofficial/toolchain@sha256:f752d09f9d3227c729ee069f29a05450bd8fa4ef5e785c0929ab8479f7dc4e64 \
+            -lc 'set -euo pipefail; make clean; make; test -s build/OrbisChromaPro.prx; ls -lh build/OrbisChromaPro.prx build/OrbisChromaPro.oelf; sha256sum build/OrbisChromaPro.prx'
 
       - name: Upload PRX artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OrbisChromaPro-${{ github.run_number }}
+          name: OrbisChromaPro-${{ github.run_number }}-${{ github.run_attempt }}
           path: build/OrbisChromaPro.prx
           if-no-files-found: error
           retention-days: 90
 
-      - name: Publish per-push GitHub release
+      - name: Publish downloadable build release
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
-          name: OrbisChroma Pro build ${{ github.run_number }}
+          tag_name: build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: OrbisChroma Pro build ${{ github.run_number }} (attempt ${{ github.run_attempt }})
           prerelease: true
           make_latest: false
           files: build/OrbisChromaPro.prx

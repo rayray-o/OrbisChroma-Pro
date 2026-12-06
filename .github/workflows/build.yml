@@ -27,18 +27,33 @@ jobs:
           git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git deps/GoldHEN_Plugins_SDK
 
       - name: Build with OpenOrbis toolchain
-        env:
-          OO_PS4_TOOLCHAIN: /lib/OpenOrbisSDK
-          GOLDHEN_SDK: ${{ github.workspace }}/deps/GoldHEN_Plugins_SDK
         run: |
           docker run --rm --user root \
             --entrypoint /bin/bash \
             -v "$GITHUB_WORKSPACE:/workspace" \
             -w /workspace \
-            -e OO_PS4_TOOLCHAIN=/lib/OpenOrbisSDK \
             -e GOLDHEN_SDK=/workspace/deps/GoldHEN_Plugins_SDK \
             openorbisofficial/toolchain@sha256:f752d09f9d3227c729ee069f29a05450bd8fa4ef5e785c0929ab8479f7dc4e64 \
-            -lc 'set -euo pipefail; make clean; make; test -s build/OrbisChromaPro.prx; ls -lh build/OrbisChromaPro.prx build/OrbisChromaPro.oelf; sha256sum build/OrbisChromaPro.prx'
+            -lc '
+              set -euo pipefail
+              echo "Searching the pinned OpenOrbis image for create-fself..."
+              CREATE_FSELF="$(find / -type f -path "*/bin/linux/create-fself" -print -quit 2>/dev/null || true)"
+              if [ -z "$CREATE_FSELF" ]; then
+                echo "ERROR: create-fself was not found in the OpenOrbis container."
+                find / -iname "*fself*" -print 2>/dev/null | head -80 || true
+                exit 20
+              fi
+              export OO_PS4_TOOLCHAIN="${CREATE_FSELF%/bin/linux/create-fself}"
+              echo "Using OpenOrbis toolchain: $OO_PS4_TOOLCHAIN"
+              test -f "$OO_PS4_TOOLCHAIN/link.x"
+              test -x "$CREATE_FSELF"
+              make clean
+              make
+              test -s build/OrbisChromaPro.prx
+              test -s build/OrbisChromaPro.oelf
+              ls -lh build/OrbisChromaPro.prx build/OrbisChromaPro.oelf
+              sha256sum build/OrbisChromaPro.prx
+            '
 
       - name: Upload PRX artifact
         uses: actions/upload-artifact@v4

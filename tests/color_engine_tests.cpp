@@ -1,5 +1,6 @@
 #include "../source/color_engine.h"
 #include "../source/pad_read_contract.h"
+#include "../source/hotkey_contract.h"
 
 #include <cassert>
 #include <cmath>
@@ -57,6 +58,16 @@ static void TestPadReadReturnContract() {
     assert(OrbisChromaPadReadSampleCount(0, 65, 64) == 0);
 }
 
+static void TestModeHotkeyMask() {
+    assert(ORBIS_CHROMA_MODE_HOTKEY_MASK == 0x00100C00u);
+    assert(OrbisChromaModeHotkeyPressed(0x00100C00u));
+    assert(OrbisChromaModeHotkeyPressed(0x00100C08u)); // Other buttons may also be held.
+    assert(!OrbisChromaModeHotkeyPressed(0x00000C00u)); // No touchpad click.
+    assert(!OrbisChromaModeHotkeyPressed(0x00100400u)); // No R1.
+    assert(!OrbisChromaModeHotkeyPressed(0x00100800u)); // No L1.
+    assert(!OrbisChromaModeHotkeyPressed(0x00000000u));
+}
+
 static void TestGammaMonotonicity() {
     uint8_t gamma[256];
     for (unsigned i = 0; i < 256; ++i) {
@@ -76,7 +87,8 @@ int main() {
     TestEnhancementBounds();
     TestBreathingAndBlackDetection();
     TestPadReadReturnContract();
+    TestModeHotkeyMask();
     TestGammaMonotonicity();
-    std::puts("OrbisChroma color-engine tests: PASS");
+    std::puts("OrbisChroma Pro tests: PASS");
     return 0;
 }

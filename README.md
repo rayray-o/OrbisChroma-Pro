@@ -1,53 +1,69 @@
 # OrbisChroma Pro
 
-A C++ GoldHEN PRX for DualShock 4 lightbar enhancement, built with the OpenOrbis PS4 Toolchain and GoldHEN Plugin SDK.
+OrbisChroma Pro is a GoldHEN userland PRX that enhances the DualShock 4 lightbar using the colour requested by the running game. It is built with the OpenOrbis PS4 Toolchain and GoldHEN Plugin SDK.
 
-## What this build actually does
+## What it does
 
-- Resolves `libScePad.sprx` exports at runtime through `sceKernelDlsym`; it does not use firmware-specific kernel offsets.
-- Hooks both `scePadRead` and `scePadReadState` when those exports are available, so the mode hotkey is not tied to only one controller polling API.
-- Intercepts `scePadSetLightBar` and `scePadResetLightBar` to retain the game's requested colour, preserve native passthrough in OFF mode, and restore the most recently requested colour when switching OFF or unloading.
-- Uses a precomputed LED response lookup table, HSV saturation handling, per-mode brightness, temporal smoothing, fast response to large colour changes, and a dim midnight-blue idle pulse when no meaningful native colour is available.
-- Preallocates all hook state and lookup-table storage. The controller hooks do not allocate memory or use dynamic containers.
-- Uses the GoldHEN SDK detour library and attempts to restore original page protection and release both detour mappings on unload.
+- Resolves `libScePad.sprx` exports through `sceKernelDlsym`; it does not use hard-coded firmware offsets.
+- Hooks `scePadRead` and `scePadReadState` when available to read the mode hotkey.
+- Intercepts `scePadSetLightBar` and `scePadResetLightBar` to capture the game's requested colour and pass it through the selected enhancement mode.
+- Provides Cinematic, Vivid Action, and OFF modes, colour saturation/brightness processing, gamma lookup, temporal smoothing, and a restrained idle colour when the game has not supplied a usable colour.
+- Restores the last observed native colour when switching OFF or unloading, where the required pad handle and original call are still valid.
 
-## Important limitation
+## Important feature boundary
 
-This release is **native-lightbar enhancement**, not true screen-capture Ambilight. The default PRX does not hook `sceVideoOutSubmitFlip` or dereference GPU display buffers. A flip submission provides a buffer index, not a promise that the corresponding memory is safe for CPU reads. Memory protection queries cannot guarantee GPU synchronization or prevent another thread from unregistering/reusing a buffer. Enabling speculative framebuffer reads would not make this production-safe.
+This build is **not HDMI/framebuffer Ambilight**. It enhances the game's requested controller-lightbar colour; it does not sample the TV image. The plugin deliberately does not dereference GPU display buffers. A display flip's buffer index alone does not prove that memory is CPU-readable, synchronised, or still owned by the same buffer. A genuine screen-sampling implementation needs a separately verified capture interface and lifecycle for each supported firmware/runtime.
 
-The current OpenOrbis public headers expose `ORBIS_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB`; the project does not assume other formats or tiled layouts are interchangeable. A real screen-synchronized implementation needs a verified capture path with explicit ownership and synchronization on each supported runtime.
-
-## Modes
+## Controls
 
 Press **L1 + R1 + touchpad click** to cycle:
 
-1. **Cinematic** — game-requested colour with restrained saturation and slower smoothing.
+1. **Cinematic** — restrained colour enhancement and slower smoothing.
 2. **Vivid Action** — stronger saturation and faster response.
-3. **OFF** — pass through native game calls and restore the last observed game colour.
+3. **OFF** — native game lightbar calls pass through.
 
-The hotkey is observed only in a process where GoldHEN has loaded this plugin. Loading a plugin for games does not automatically prove that it is also loaded in the XMB process.
+The hotkey only works in processes where GoldHEN has loaded this PRX. Loading the plugin into games does not imply that it is also loaded into the XMB process.
 
-## Build
+## Build with GitHub Actions
 
-GitHub Actions downloads the OpenOrbis toolchain container, clones `GoldHEN/GoldHEN_Plugins_SDK`, builds its static hook library, and produces `build/OrbisChromaPro.prx`.
+Push to `main`, push a `v*` tag, or manually run **Build OrbisChroma Pro** from the Actions tab. The workflow:
 
-For an existing OpenOrbis environment:
+1. Checks out pinned revisions of the GoldHEN Plugin SDK and OpenOrbis `create-fself` source.
+2. Builds `create-fself` with Go on the GitHub runner. The OpenOrbis Docker image contains the toolchain/sysroot and linker script but does not ship this separate helper executable.
+3. Installs the generated helper into `$OO_PS4_TOOLCHAIN/bin/linux/create-fself` inside the container.
+4. Builds the GoldHEN static hook library, compiles and links the PRX, converts it to a PS4 library SELF, and verifies all output files are non-empty.
+5. Uploads `build/OrbisChromaPro.prx` as a workflow artifact and attaches it to a prerelease for push events.
+
+The external dependencies and container image are pinned in `.github/workflows/build.yml` so a moving upstream branch or image tag does not silently change the build inputs.
+
+## Manual build (Linux)
+
+Use the OpenOrbis Docker image/environment with `OO_PS4_TOOLCHAIN` set to the installed SDK root (the official image uses `/lib/OpenOrbisSDK`). From the repository root:
 
 ```sh
-export OO_PS4_TOOLCHAIN=/path/to/OpenOrbis-PS4-Toolchain
+mkdir -p deps .ci-tools
+git clone https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git deps/GoldHEN_Plugins_SDK
+git clone https://github.com/OpenOrbis/create-fself.git deps/create-fself
+cd deps/create-fself/cmd/create-fself
+go build -trimpath -modfile=go-linux.mod -ldflags="-s -w" -o ../../../../.ci-tools/create-fself .
+cd ../../../../
+install -D -m 0755 .ci-tools/create-fself "$OO_PS4_TOOLCHAIN/bin/linux/create-fself"
 export GOLDHEN_SDK="$PWD/deps/GoldHEN_Plugins_SDK"
-git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git "$GOLDHEN_SDK"
 make clean
 make
 ```
 
-The build requires the SDK's `clang`, `clang++`, `ld.lld`, and `llvm-ar` tools. The root Makefile deliberately does not pass an `AR` override into the SDK Makefile; the previous workflow accidentally passed an empty `AR`, which caused `/bin/sh: rcs: not found`.
+The required build outputs are:
+
+- `build/OrbisChromaPro.elf` — linked ELF before SELF conversion.
+- `build/OrbisChromaPro.oelf` — OpenOrbis intermediate library ELF.
+- `build/OrbisChromaPro.prx` — final PRX library.
 
 ## Install
 
 1. Enable GoldHEN plugin loading on a compatible PS4/GoldHEN setup.
 2. Copy `OrbisChromaPro.prx` to `/data/GoldHEN/plugins/OrbisChromaPro.prx`.
-3. Add the path to the applicable section in `/data/GoldHEN/plugins.ini`, for example:
+3. Add that path to the appropriate section of `/data/GoldHEN/plugins.ini`, for example:
 
 ```ini
 [default]
@@ -56,10 +72,9 @@ The build requires the SDK's `clang`, `clang++`, `ld.lld`, and `llvm-ar` tools. 
 
 4. Restart the relevant process or reload plugins using the method supported by your GoldHEN version.
 
-## Compatibility and safety notes
+## Compatibility and runtime cautions
 
+- A successful CI build only proves that the source compiled and linked against the selected SDK/toolchain. It does not prove the plugin is safe or compatible with every PS4 firmware, title, controller, or hook combination.
+- Module paths, symbol availability, calling conventions, target function prologues, detour coexistence, and lifecycle behaviour need testing on each supported runtime.
 - No firmware-wide, future-firmware, or zero-crash guarantee is claimed.
-- Symbol presence, module paths, function prologues, calling conventions, and detour coexistence must be tested on each firmware and title.
-- The plugin's hooks execute in the process where GoldHEN loads the PRX.
-- Do not enable speculative framebuffer dereferencing on a retail console and treat it as safe merely because an address passes a memory-protection query.
 - This is community homebrew software, not Sony-certified software.

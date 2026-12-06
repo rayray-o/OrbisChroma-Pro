@@ -1,12 +1,14 @@
-# OrbisChroma Pro - OpenOrbis + GoldHEN Plugin SDK
-# The GoldHEN SDK Makefile selects llvm-ar itself. Do not pass AR from this
-# Makefile: doing so can override the SDK's correct tool selection with empty.
+# OrbisChroma Pro - OpenOrbis PS4 Toolchain + GoldHEN Plugin SDK
+#
+# The OpenOrbis Docker image supplies the compiler/sysroot, but the current
+# GoldHEN SDK build also requires OpenOrbis/create-fself. CI builds that helper
+# from its pinned upstream source and installs it at the path checked below.
 
 OO_PS4_TOOLCHAIN ?= /lib/OpenOrbisSDK
 GOLDHEN_SDK ?= $(CURDIR)/deps/GoldHEN_Plugins_SDK
 
-CXX = clang++
-LD = ld.lld
+CXX := clang++
+LD := ld.lld
 
 BUILD_DIR := build
 SOURCE := source/main.cpp
@@ -27,29 +29,34 @@ LIBS := -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule -lm
 TARGET_FLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables \
                 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
                 -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter \
-                -isysroot $(OO_PS4_TOOLCHAIN) \
-                -isystem $(OO_PS4_TOOLCHAIN)/include \
-                -isystem $(OO_PS4_TOOLCHAIN)/include/c++/v1 \
-                -I$(GOLDHEN_SDK)/include
-CXXFLAGS := $(TARGET_FLAGS) -std=c++17
-LDFLAGS := -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x \
-           -e _init --eh-frame-hdr -L$(OO_PS4_TOOLCHAIN)/lib \
-           -L$(GOLDHEN_SDK) $(LIBS)
+                -isysroot "$(OO_PS4_TOOLCHAIN)" \
+                -isystem "$(OO_PS4_TOOLCHAIN)/include" \
+                -isystem "$(OO_PS4_TOOLCHAIN)/include/c++/v1" \
+                -I"$(GOLDHEN_SDK)/include"
+CXXFLAGS := $(TARGET_FLAGS) -std=c++17 -MMD -MP
+LDFLAGS := -m elf_x86_64 -pie --script "$(OO_PS4_TOOLCHAIN)/link.x" \
+           -e _init --eh-frame-hdr -L"$(OO_PS4_TOOLCHAIN)/lib" \
+           -L"$(GOLDHEN_SDK)" $(LIBS)
 
 .PHONY: all sdk clean verify-tools
 .DEFAULT_GOAL := all
+.NOTPARALLEL:
 
 all: $(TARGET)
 
 verify-tools:
-	@test -f "$(OO_PS4_TOOLCHAIN)/link.x" || (echo "OpenOrbis linker script not found: $(OO_PS4_TOOLCHAIN)/link.x"; exit 1)
-	@test -x "$(CREATE_FSELF)" || (echo "create-fself not found or not executable: $(CREATE_FSELF)"; exit 1)
-	@test -f "$(GOLDHEN_SDK)/Makefile" || (echo "GoldHEN SDK not found: $(GOLDHEN_SDK)"; exit 1)
+	@test -f "$(OO_PS4_TOOLCHAIN)/link.x" || { echo "ERROR: OpenOrbis linker script missing: $(OO_PS4_TOOLCHAIN)/link.x"; exit 1; }
+	@test -d "$(OO_PS4_TOOLCHAIN)/include/orbis" || { echo "ERROR: OpenOrbis headers missing under $(OO_PS4_TOOLCHAIN)/include/orbis"; exit 1; }
+	@test -x "$(CREATE_FSELF)" || { echo "ERROR: create-fself missing or not executable: $(CREATE_FSELF). Build OpenOrbis/create-fself and install it there before make."; exit 1; }
+	@test -f "$(GOLDHEN_SDK)/Makefile" || { echo "ERROR: GoldHEN Plugin SDK Makefile missing: $(GOLDHEN_SDK)/Makefile"; exit 1; }
+	@command -v "$(CXX)" >/dev/null 2>&1 || { echo "ERROR: $(CXX) is not on PATH"; exit 1; }
+	@command -v "$(LD)" >/dev/null 2>&1 || { echo "ERROR: $(LD) is not on PATH"; exit 1; }
+	@command -v llvm-ar >/dev/null 2>&1 || { echo "ERROR: llvm-ar is not on PATH"; exit 1; }
 
 sdk: verify-tools
 	$(MAKE) -C "$(GOLDHEN_SDK)" all PRINTF=1 OO_PS4_TOOLCHAIN="$(OO_PS4_TOOLCHAIN)"
-	@test -f "$(GOLDHEN_SDK)/libGoldHEN_Hook.a" || (echo "GoldHEN static library was not produced"; exit 1)
-	@test -f "$(GOLDHEN_SDK)/build/crtprx.o" || (echo "GoldHEN PRX CRT object was not produced"; exit 1)
+	@test -s "$(GOLDHEN_SDK)/libGoldHEN_Hook.a" || { echo "ERROR: GoldHEN static hook library was not produced"; exit 1; }
+	@test -s "$(GOLDHEN_SDK)/build/crtprx.o" || { echo "ERROR: GoldHEN PRX CRT object was not produced"; exit 1; }
 
 $(BUILD_DIR):
 	mkdir -p "$@"
@@ -57,13 +64,16 @@ $(BUILD_DIR):
 $(OBJECT): $(SOURCE) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c "$<" -o "$@"
 
+-include $(OBJECT:.o=.d)
+
 $(TARGET): sdk $(OBJECT)
 	$(LD) "$(GOLDHEN_SDK)/build/crtprx.o" "$(OBJECT)" -o "$(ELF)" $(LDFLAGS)
-	$(CREATE_FSELF) -in="$(ELF)" -out="$(OELF)" --lib="$@" --paid 0x3800000000000011
-	@test -s "$(OELF)" || (echo "create-fself did not produce $(OELF)"; exit 1)
-	@test -s "$@" || (echo "create-fself did not produce $(TARGET)"; exit 1)
+	"$(CREATE_FSELF)" -in="$(ELF)" -out="$(OELF)" --lib="$@" --paid 0x3800000000000011
+	@test -s "$(ELF)" || { echo "ERROR: linker did not produce $(ELF)"; exit 1; }
+	@test -s "$(OELF)" || { echo "ERROR: create-fself did not produce $(OELF)"; exit 1; }
+	@test -s "$@" || { echo "ERROR: create-fself did not produce $(TARGET)"; exit 1; }
 	@echo "SUCCESS: $(TARGET)"
 
 clean:
 	rm -rf "$(BUILD_DIR)"
-	@if test -f "$(GOLDHEN_SDK)/Makefile"; then $(MAKE) -C "$(GOLDHEN_SDK)" clean || true; fi
+	@if test -f "$(GOLDHEN_SDK)/Makefile"; then $(MAKE) -C "$(GOLDHEN_SDK)" clean; fi

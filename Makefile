@@ -8,7 +8,7 @@ CXX := clang++
 LD := ld.lld
 BUILD_DIR := build
 SOURCE := source/main.cpp
-COLOR_HEADERS := source/color_engine.h source/pad_read_contract.h source/hotkey_contract.h
+SOURCE_HEADERS := source/color_engine.h source/pad_read_contract.h source/hotkey_contract.h source/notification_abi.h
 OBJECT := $(BUILD_DIR)/main.o
 ELF := $(BUILD_DIR)/OrbisChromaPro.elf
 OELF := $(BUILD_DIR)/OrbisChromaPro.oelf
@@ -39,8 +39,10 @@ LDFLAGS := -m elf_x86_64 -pie --script "$(OO_PS4_TOOLCHAIN)/link.x" \
 HOST_CXX ?= c++
 HOST_TEST := $(BUILD_DIR)/color_engine_tests
 HOST_TEST_FLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined
+HOST_SYNTAX_FLAGS := -std=c++17 -Wall -Wextra -Wno-unused-parameter -fsyntax-only
+HOST_API_STUBS := tests/ps4_api_stubs
 
-.PHONY: all sdk clean verify-tools test
+.PHONY: all sdk clean verify-tools test host-syntax
 .DEFAULT_GOAL := all
 .NOTPARALLEL:
 
@@ -63,7 +65,7 @@ sdk: verify-tools
 $(BUILD_DIR):
 	mkdir -p "$@"
 
-$(OBJECT): $(SOURCE) $(COLOR_HEADERS) | $(BUILD_DIR)
+$(OBJECT): $(SOURCE) $(SOURCE_HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c "$(SOURCE)" -o "$@"
 
 -include $(OBJECT:.o=.d)
@@ -76,10 +78,13 @@ $(TARGET): sdk $(OBJECT)
 	@test -s "$@" || { echo "ERROR: create-fself did not produce $(TARGET)"; exit 1; }
 	@echo "SUCCESS: $(TARGET)"
 
-$(HOST_TEST): tests/color_engine_tests.cpp $(COLOR_HEADERS) | $(BUILD_DIR)
+$(HOST_TEST): tests/color_engine_tests.cpp $(SOURCE_HEADERS) | $(BUILD_DIR)
 	$(HOST_CXX) $(HOST_TEST_FLAGS) -Isource "$<" -o "$@" -lm
 
-test: $(HOST_TEST)
+host-syntax:
+	$(HOST_CXX) $(HOST_SYNTAX_FLAGS) -I"$(HOST_API_STUBS)" -Isource "$(SOURCE)"
+
+test: $(HOST_TEST) host-syntax
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./$(HOST_TEST)
 
 clean:

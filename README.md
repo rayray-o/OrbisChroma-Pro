@@ -45,7 +45,7 @@ Runtime symbol lookup is more portable than fixed firmware offsets, but it does 
 
 ## Build and tests
 
-Run host-side colour, Pad-read contract, and shortcut-mask tests without a PS4 SDK:
+Run host-side colour, Pad-read contract, shortcut-mask, notification-ABI, and source syntax checks without a PS4 SDK:
 
 ```sh
 make test

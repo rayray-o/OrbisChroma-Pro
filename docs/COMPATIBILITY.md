@@ -2,48 +2,45 @@
 
 ## Compatibility target
 
-OrbisChroma Pro is built for the PS4 x86-64 userland ABI used by the OpenOrbis PS4 toolchain. It does not use hard-coded firmware offsets for the Pad exports. At plugin load it resolves the `scePad*` exports from `libScePad.sprx` and checks the memory permissions and instruction prologues before installing each hook.
+OrbisChroma Pro targets the PS4 x86-64 userland ABI used by the OpenOrbis PS4 toolchain. It resolves Pad exports from `libScePad.sprx` at runtime and does not rely on fixed firmware offsets.
 
-That design can travel across firmware revisions more readily than fixed-address hooks, but it is **not a promise of universal firmware support**. Firmware revisions can change exported symbols, function prologues, system module paths, memory mappings, and runtime behaviour. GoldHEN must also support the exact firmware and load plugins in the target process.
+That makes the source more adaptable to firmware revisions than fixed-address hooks, but it is **not a guarantee of universal firmware support**. Firmware can change exports, function prologues, memory mappings, module paths, and runtime behaviour. GoldHEN must also support the exact firmware and load plugins in the target process.
 
-## Fail-closed hook policy
+## Hook policy
 
-The pinned GoldHEN SDK detour engine copies instructions into a trampoline without relocating RIP-relative operands or relative branches. OrbisChroma therefore pre-decodes the bytes that would be copied and refuses that hook when it sees:
+The pinned GoldHEN SDK detour copies instructions into a trampoline without relocating relative branches or RIP-relative operands. OrbisChroma refuses those prologues rather than installing a trampoline that may execute incorrectly.
 
-- a relative call, jump, or conditional branch;
-- a RIP-relative memory operand;
-- an invalid instruction or a prologue that crosses the executable memory region;
-- a patch range that does not match the SDK's decoded range.
+The lightbar setter hook is required. Input hooks are optional so that lightbar enhancement can remain active even when a particular runtime's input prologue is unsafe. In that case the startup notification explicitly says `HOTKEY UNAVAILABLE`; no claim is made that the shortcut is working.
 
-A refused hook is safer than installing a trampoline that may execute incorrectly. The lightbar hook is required. The input hooks are optional: if neither is safe, the lightbar enhancement still runs in Cinematic mode, but the mode hotkey is unavailable.
+## Shortcut contract
+
+The established mode shortcut remains **L1 + R1 + touchpad click**. The OpenOrbis button masks are L1 `0x0400`, R1 `0x0800`, and touchpad `0x100000`. Host tests verify that all three bits must be set and that omitting any one of them does not trigger the mode switch.
 
 ## Firmware matrix
 
 | Firmware / environment | Status |
 |---|---|
-| Any PS4 firmware with a compatible GoldHEN plugin loader, the required `libScePad.sprx` exports, and safe prologues | Candidate compatibility; needs hardware validation |
-| Firmware with missing exports, changed ABI, or rejected prologues | Unsupported by this build; hooks are not installed |
-| Firmware not supported by the installed GoldHEN build/exploit | Unsupported, regardless of this PRX |
-| Firmware not tested on a physical console | Not verified |
+| Firmware with compatible GoldHEN, Pad exports, and safe hook prologues | Candidate compatibility; requires hardware validation |
+| Missing Pad export or rejected prologue | Unsupported by the relevant hook on that runtime |
+| Firmware not supported by the installed GoldHEN build | Unsupported, regardless of this PRX |
+| Firmware not tested on physical hardware | Not verified |
 
-The official GoldHEN v2.4b18 GitHub release lists support for 5.05, 6.71/6.72, 9.00, 9.60, 10.00/10.01, 10.50, 10.70/10.71, and 11.00. Other GoldHEN builds or community releases may cover additional versions; confirm the exact GoldHEN build before treating a firmware as supported.
+Do not add a firmware to a verified-support list until the plugin has been tested on that firmware and exact GoldHEN build.
 
 ## What CI proves
 
-CI runs the host-side colour-engine tests, builds the plugin against pinned SDK inputs, checks that the resulting file has the expected PS4 SELF header, checks key embedded strings, and records a SHA-256 digest.
+CI runs host-side tests, builds against pinned SDK inputs, checks the generated SELF header and embedded markers, and records a SHA-256 digest.
 
-CI does **not** prove that a particular firmware's runtime exports and prologues are accepted, that the PRX can safely detour code while other game threads are executing, or that the lightbar works with every title/controller. Those require a physical PS4 validation matrix.
+CI does **not** prove that a particular firmware's exports and prologues are accepted, that the detours work in a specific game, or that controller input reaches the hooked API. Those require a physical PS4.
 
-## Required hardware validation before broad release
+## Hardware validation checklist
 
-For every firmware/GoldHEN combination claimed as supported, record:
+For each firmware / GoldHEN / game combination, record:
 
 1. Firmware version and exact GoldHEN build.
-2. PS4 model and whether the target is a game process or system shell process.
-3. Plugin load result and resolved Pad exports.
-4. Which hooks were installed or safely rejected.
-5. L1 + R1 + touchpad mode cycling.
-6. Game-driven colour updates, reset behaviour, OFF passthrough, and multiple controller handling.
-7. Game close, plugin unload, rest-mode transition, and recovery after a failed/unsupported hook.
-
-Do not add a firmware to the verified list until those tests pass on hardware.
+2. Game title ID and process where the plugin was loaded.
+3. Startup notification: input hook ready or unavailable.
+4. Whether the one-time controller-input notification appeared.
+5. Whether L1 + R1 + touchpad click cycles through all three modes and shows mode notifications.
+6. Game-driven lightbar colour, OFF passthrough, reset behaviour, controller close/reopen, and multiple-controller behaviour.
+7. Process exit and plugin unload behaviour.

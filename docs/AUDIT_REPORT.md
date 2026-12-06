@@ -1,77 +1,65 @@
-# OrbisChroma Pro — source and Run #17 artifact audit
+# OrbisChroma Pro — hotkey and notification audit
 
-Audit baseline: repository commit `a97980b66bb79c6ab491a41001cd7a133f73d51d`, GitHub Actions run #17, artifact `OrbisChromaPro-17-1`.
+## Scope
 
-## Baseline artifact inspection
+This update audits the current source design and adds diagnostics around the controller shortcut. It does not claim a verified PS4 runtime fix: the exact failure on a console cannot be proven from source alone without its runtime hook log and a hardware test.
 
-The run #17 artifact was downloaded and its contained `OrbisChromaPro.prx` was inspected. The binary is a PS4 SELF/library package, not a plain ELF file. Its first four bytes match the SELF header used by the successful run, it contains the expected product and Pad-library strings, and its SHA-256 is:
+## Confirmed findings and changes
 
-`5b092c9958a448ccc998906356d27ba54ccc3601c85107c8401ed1cda383c2ea`
+### 1. The plugin could report success with no input hook
 
-The size is 25,056 bytes. This establishes that the artifact is structurally consistent with the successful CI output; it does not establish that GoldHEN can load it or that the hooks work on a console.
+Previously, `InstallPadHooks()` returned success even if both `scePadRead` and `scePadReadState` detours failed. `plugin_load()` then logged a generic loaded message. In that state the lightbar setter could be active while the mode shortcut was impossible.
 
-## Confirmed source issues
+**Change:** the startup notification now reports whether `scePadRead`, `scePadReadState`, both, or neither input hook installed. The lightbar feature remains available if the optional input detours are rejected, but the status no longer describes the hotkey as ready.
 
-### 1. `scePadRead` success handling was incorrect
+### 2. There was no on-screen feedback
 
-The original hook processed samples only when `scePadRead` returned a positive value and then treated that value as the sample count. OpenOrbis documents zero as success and a non-zero value as failure. Therefore, the documented successful path never processed any input samples through that hook.
+Previously, mode changes were only written to the GoldHEN debug log. The PRX did not send PS4 notifications, so the user had no on-screen confirmation that it loaded or that a mode changed.
 
-**Correction:** the replacement treats zero as success and processes the requested sample capacity after validating it. The return contract is isolated in a small helper and covered by host tests.
+**Change:** use the OpenOrbis `OrbisNotificationRequest` and `sceKernelSendNotificationRequest` API. The request is zero-initialized, the message is bounded, and compile-time checks verify the expected `0xC30` structure size and `0x2D` message offset.
 
-### 2. Controller state was shared across all handles
+Notifications now cover startup state, first successful input polling, and mode changes. Input polling notification is sent once per plugin load to avoid spamming the notification queue.
 
-The original implementation shared native colour, smoothing output, last LED tick, and hotkey state globally. One controller could overwrite or throttle another controller's state.
+### 3. Failed hook installation had insufficient diagnostics
 
-**Correction:** the replacement stores those values per controller handle, adds a close hook when its prologue is safe, and uses a bounded state table. When the table is exhausted, new handles fall back to native game behaviour instead of corrupting another controller's state.
+Previously, hook failures were reduced to generic messages. It was not possible to distinguish a missing symbol, inaccessible target memory, rejected prologue, SDK allocation failure, trampoline mismatch, or protection-restore failure.
 
-### 3. OFF mode could leave stale native colour state
+**Change:** each hook installation reports the symbol and the specific failure reason in the GoldHEN debug log. The conservative relocation checks remain in place.
 
-The original code captured the game's requested colour before forwarding calls in OFF mode. The replacement initially needed to preserve this behaviour explicitly while changing the state model.
+### 4. Shortcut mask needed to be locked down by tests
 
-**Correction:** the replacement continues recording the latest native game request during OFF mode. Cycling back to an enhancement mode starts from the latest request, not a stale colour.
+OpenOrbis defines L1 as `0x0400`, R1 as `0x0800`, and touchpad click as `0x100000`.
 
-### 4. The pinned SDK detour engine does not relocate copied instructions
+**Change:** the original L1 + R1 + touchpad combo is retained and extracted into a small contract helper. Host tests verify the exact mask and the missing-button cases. The shortcut has not been changed.
 
-The pinned GoldHEN SDK's x64 detour copies the target prologue into a trampoline. It does not rewrite relative branches or RIP-relative memory operands after moving those instructions. Those copied instructions can refer to the wrong address.
+### 5. Pad-read success contract
 
-**Correction:** the replacement decodes the instructions before patching and refuses a target prologue containing relative control-flow instructions, RIP-relative operands, invalid instructions, an oversized patch range, or a patch that crosses the executable region. An unsafe hook is skipped; the required lightbar hook must pass validation before initialization succeeds.
+OpenOrbis documents `scePadRead` and `scePadReadState` as returning zero on success and non-zero on failure. The Pad-read helper keeps that documented contract and rejects invalid requested counts outside the API's defined 64-entry maximum.
 
-### 5. Unload did not track active callbacks
+## Existing safety design retained
 
-The original cleanup restored code and immediately unmapped trampoline storage. A callback already executing could still be using that memory.
+- Runtime symbol resolution is used instead of firmware-specific offsets.
+- The pinned GoldHEN SDK detour does not relocate relative branches or RIP-relative memory operands; the prologue validator continues to reject those cases.
+- Lightbar and hotkey state is tracked per controller handle.
+- Callback draining is attempted before trampoline allocations are released during unload.
 
-**Correction:** the replacement counts callbacks, restores detours before releasing their storage, waits for callbacks to drain, and adds a short grace interval. If callbacks do not drain in time, it retains trampoline allocations rather than freeing them while they are visibly active.
-
-## Additional engineering improvements
-
-- The colour math was separated into a header that can be tested on a normal host compiler.
-- Host tests cover RGB/HSV round-trips, packing, enhancement bounds, gamma monotonicity, idle colour behaviour, near-black detection, and the `scePadRead` return contract.
-- CI now runs those tests with AddressSanitizer and UndefinedBehaviorSanitizer before attempting the PS4 build.
-- CI performs a structural check of the generated PS4 SELF, records a SHA-256, and publishes a release bundle with the PRX, compatibility notes, and checksum.
-- The compatibility notes distinguish runtime symbol compatibility from actual hardware verification.
-
-## Remaining risks and evidence gaps
-
-1. **No physical PS4 test has been performed for this replacement.** The new source has passed host-side tests and a host syntax-only compile against API stubs, but it has not yet been built by the pinned OpenOrbis/GoldHEN toolchain in this environment.
-2. **Thread-safe installation is not fully solved.** The SDK detour engine writes the target function while other process threads may be executing it. Prologue validation avoids known relocation hazards but does not stop the other threads. Reliable stop-the-world patching needs a firmware-validated thread-suspension strategy or a different hook mechanism.
-3. **Unload cannot be claimed universally race-free.** A callback could have branched to the plugin but not yet entered its callback counter when the unload path begins. The grace period reduces that window but is not a formal guarantee. Validate plugin unload on hardware, and prefer process-lifecycle teardown over live unload during game execution.
-4. **Firmware compatibility remains conditional.** No fixed firmware offsets are used, but each firmware/GoldHEN combination must expose compatible Pad functions and safe prologues. The firmware list supported by GoldHEN is not automatically the plugin's verified support list.
-5. **Screen/HDMI Ambilight is not implemented.** This code only adapts colours requested by games through the Pad API.
-
-## Run #29 cross-compilation regression correction
-
-The first replacement attempt omitted two BSD compatibility typedefs that were present in the known-good Run #17 source. The pinned OpenOrbis headers reference `u_short` and `u_int`, while this toolchain configuration does not expose those aliases through `<sys/types.h>`. The replacement `source/main.cpp` now declares `u_short` and `u_int` immediately after `<sys/types.h>` and before any `<orbis/...>` headers, matching the successful baseline's compatibility arrangement.
-
-The host-side sanitizer test suite was rerun after this correction and passed. The PS4 cross-toolchain build has **not** yet been rerun, so this corrects the exact compiler diagnostic observed in Run #29 but does not establish that the complete PRX build now succeeds.
-
-## Validation status of this replacement ZIP
+## Validation performed for this replacement
 
 | Check | Result |
 |---|---|
-| Host colour and Pad-read contract tests after Run #29 correction | Passed |
-| Host syntax-only compile using API stubs | Passed |
-| Run #17 baseline PRX structural inspection | Passed |
-| New replacement cross-toolchain build after Run #29 correction | Not yet rerun; GitHub Actions must confirm |
-| New replacement on-console load and runtime tests | Not run |
+| Host sanitizer tests | Passed |
+| Host syntax-only compile of `source/main.cpp` against API stubs | Passed |
+| Shortcut mask contract tests | Passed |
+| OpenOrbis notification request layout assertions | Passed against the reconstructed header layout and checked source definition |
+| Pinned OpenOrbis / GoldHEN cross-toolchain build | Not run in this environment; GitHub Actions must confirm |
+| PS4 12.50 + GoldHEN runtime test | Not run; requires the user's console |
 
-Do not replace the baseline PRX with a claim that it contains these fixes. A new PRX must be generated from this replacement source by the pinned GitHub Actions build and then tested on a PS4.
+## Remaining risks and evidence gaps
+
+1. The exact reason the input detour did not activate on the user's PS4 remains unproven until the new startup status and per-hook debug messages are observed.
+2. A detour can be correctly installed but not invoked if the game calls a different polling path or binds a different import. The one-time input-poll notification separates installation from callback execution.
+3. A callback can run but never see all three bits in `OrbisPadData.buttons`; in that case the next diagnostic step is a safe button-state trace, not changing the shortcut speculatively.
+4. The SDK writes target code while other process threads may be executing. Prologue validation does not make installation fully stop-the-world safe.
+5. Unload has a callback-drain/grace mechanism but is not proven race-free for every firmware/runtime.
+6. A successful CI build proves package integrity, not console compatibility.
+7. This plug-in is not HDMI/framebuffer Ambilight; it only adapts game-requested controller lightbar colours.

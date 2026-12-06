@@ -1,64 +1,65 @@
 # OrbisChroma Pro
 
-A C++ GoldHEN userland plugin project for the OpenOrbis PS4 Toolchain.
+A C++ GoldHEN PRX for DualShock 4 lightbar enhancement, built with the OpenOrbis PS4 Toolchain and GoldHEN Plugin SDK.
+
+## What this build actually does
+
+- Resolves `libScePad.sprx` exports at runtime through `sceKernelDlsym`; it does not use firmware-specific kernel offsets.
+- Hooks both `scePadRead` and `scePadReadState` when those exports are available, so the mode hotkey is not tied to only one controller polling API.
+- Intercepts `scePadSetLightBar` and `scePadResetLightBar` to retain the game's requested colour, preserve native passthrough in OFF mode, and restore the most recently requested colour when switching OFF or unloading.
+- Uses a precomputed LED response lookup table, HSV saturation handling, per-mode brightness, temporal smoothing, fast response to large colour changes, and a dim midnight-blue idle pulse when no meaningful native colour is available.
+- Preallocates all hook state and lookup-table storage. The controller hooks do not allocate memory or use dynamic containers.
+- Uses the GoldHEN SDK detour library and attempts to restore original page protection and release both detour mappings on unload.
+
+## Important limitation
+
+This release is **native-lightbar enhancement**, not true screen-capture Ambilight. The default PRX does not hook `sceVideoOutSubmitFlip` or dereference GPU display buffers. A flip submission provides a buffer index, not a promise that the corresponding memory is safe for CPU reads. Memory protection queries cannot guarantee GPU synchronization or prevent another thread from unregistering/reusing a buffer. Enabling speculative framebuffer reads would not make this production-safe.
+
+The current OpenOrbis public headers expose `ORBIS_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB`; the project does not assume other formats or tiled layouts are interchangeable. A real screen-synchronized implementation needs a verified capture path with explicit ownership and synchronization on each supported runtime.
+
+## Modes
+
+Press **L1 + R1 + touchpad click** to cycle:
+
+1. **Cinematic** — game-requested colour with restrained saturation and slower smoothing.
+2. **Vivid Action** — stronger saturation and faster response.
+3. **OFF** — pass through native game calls and restore the last observed game colour.
+
+The hotkey is observed only in a process where GoldHEN has loaded this plugin. Loading a plugin for games does not automatically prove that it is also loaded in the XMB process.
 
 ## Build
 
-The GitHub Actions workflow clones the GoldHEN Plugin SDK, builds its static hook library, and compiles `build/OrbisChromaPro.prx` in the official OpenOrbis toolchain container.
+GitHub Actions downloads the OpenOrbis toolchain container, clones `GoldHEN/GoldHEN_Plugins_SDK`, builds its static hook library, and produces `build/OrbisChromaPro.prx`.
 
-For a local Linux build:
+For an existing OpenOrbis environment:
 
 ```sh
 export OO_PS4_TOOLCHAIN=/path/to/OpenOrbis-PS4-Toolchain
 export GOLDHEN_SDK="$PWD/deps/GoldHEN_Plugins_SDK"
+git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git "$GOLDHEN_SDK"
+make clean
 make
 ```
 
-The default build is `FB_READ=0`. The optional framebuffer reader is enabled with:
+The build requires the SDK's `clang`, `clang++`, `ld.lld`, and `llvm-ar` tools. The root Makefile deliberately does not pass an `AR` override into the SDK Makefile; the previous workflow accidentally passed an empty `AR`, which caused `/bin/sh: rcs: not found`.
 
-```sh
-make clean
-make FB_READ=1
-```
+## Install
 
-`FB_READ=1` is experimental only. It is not the recommended runtime configuration.
-
-## Controls
-
-Press **L1 + R1 + Touchpad button** (the physical touchpad click) to cycle:
-
-1. Cinematic Smart Ambilight
-2. Vivid Action Mode
-3. OFF (pass through native lightbar requests and restore the latest observed game color)
-
-A GoldHEN/Orbis notification is requested after each mode change.
-
-## Runtime behavior and limitations
-
-- The plugin exports the GoldHEN `plugin_load` and `plugin_unload` entry points and uses the GoldHEN SDK x64 detour implementation.
-- It resolves `libScePad.sprx` functions at runtime and fails closed if the module or required exports cannot be found.
-- The default build does **not** dereference GPU-owned display buffers. Until a trusted frame source exists, the lightbar uses a dim midnight-blue breathing pulse. This means the default build does not yet provide live screen-synchronized Ambilight.
-- `sceVideoOutSubmitFlip` receives a buffer index; it does not hand the plugin a guaranteed CPU-readable framebuffer pointer. The optional adapter separately tracks buffers passed to `sceVideoOutRegisterBuffers`, then checks format, linear tiling, pitch, range, and CPU read protection before sampling.
-- Those checks cannot prove that the GPU is not writing to a buffer or that another thread will not unregister/free it while it is sampled. Consequently the experimental reader can still fault or interfere with a title. It is disabled by default and must not be described as crash-proof.
-- The current OpenOrbis headers identify `ORBIS_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB`; they do not define every format named in the original feature brief. Unknown formats are rejected.
-- The plugin runs only in the process where GoldHEN loads it. Loading it for games does not, by itself, guarantee that it also runs in the XMB process.
-- GoldHEN's detour library changes executable function prologues. Symbol availability, function signatures, prologue layout, process permissions, and module paths must be tested on each firmware and title. Dynamic symbol lookup does not make the ABI universal.
-
-No Sony certification, firmware-wide compatibility, zero-crash guarantee, or future-firmware guarantee is claimed. Test on a development console and keep a recovery method available before enabling experimental hooks.
-
-## Installation
-
-After the PRX is built, place it at:
-
-```text
-/data/GoldHEN/plugins/OrbisChromaPro.prx
-```
-
-Add it to the appropriate GoldHEN plugin configuration, for example:
+1. Enable GoldHEN plugin loading on a compatible PS4/GoldHEN setup.
+2. Copy `OrbisChromaPro.prx` to `/data/GoldHEN/plugins/OrbisChromaPro.prx`.
+3. Add the path to the applicable section in `/data/GoldHEN/plugins.ini`, for example:
 
 ```ini
 [default]
 /data/GoldHEN/plugins/OrbisChromaPro.prx
 ```
 
-Enable plugin loading in GoldHEN. The plugin configuration and loader behavior are controlled by the installed GoldHEN version.
+4. Restart the relevant process or reload plugins using the method supported by your GoldHEN version.
+
+## Compatibility and safety notes
+
+- No firmware-wide, future-firmware, or zero-crash guarantee is claimed.
+- Symbol presence, module paths, function prologues, calling conventions, and detour coexistence must be tested on each firmware and title.
+- The plugin's hooks execute in the process where GoldHEN loads the PRX.
+- Do not enable speculative framebuffer dereferencing on a retail console and treat it as safe merely because an address passes a memory-protection query.
+- This is community homebrew software, not Sony-certified software.

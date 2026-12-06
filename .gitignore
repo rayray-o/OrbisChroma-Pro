@@ -1,0 +1,6 @@
+/build/
+/deps/
+*.elf
+*.o
+*.prx
+*.oelf
